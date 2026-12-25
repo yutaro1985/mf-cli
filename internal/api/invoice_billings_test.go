@@ -246,3 +246,59 @@ func TestBuildDeleteBillingRequest_EscapesID(t *testing.T) {
 		t.Errorf("URL did not escape ID: %s", out.URL)
 	}
 }
+
+func TestDownloadBillingPDF_BearerBoundary(t *testing.T) {
+	for _, route := range []string{"direct", "redirect", "metadata redirect"} {
+		t.Run(route, func(t *testing.T) {
+			var received atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received.Add(1)
+				if r.Header.Get("Authorization") != "" || r.Referer() != "" {
+					t.Error("credentials or source URL reached another origin")
+				}
+				w.Write([]byte("%PDF-1.7\n%%EOF"))
+			}))
+			defer other.Close()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v3/billings/example" {
+					if r.Header.Get("Authorization") != "Bearer valid-token" {
+						t.Error("missing API authorization")
+					}
+					switch route {
+					case "metadata redirect":
+						http.Redirect(w, r, other.URL+"/?signature=private", http.StatusFound)
+					case "direct":
+						fmt.Fprintf(w, `{"pdf_url":"%s"}`, other.URL)
+					case "redirect":
+						fmt.Fprintf(w, `{"pdf_url":"http://%s/file?signature=private"}`, r.Host)
+					}
+					return
+				}
+				if r.URL.Path == "/file" {
+					if r.Header.Get("Authorization") != "Bearer valid-token" {
+						t.Error("missing same-origin authorization")
+					}
+					http.Redirect(w, r, "/hop", http.StatusFound)
+					return
+				}
+				if r.Header.Get("Authorization") != "" || r.Referer() != "" {
+					t.Error("credentials reached same-origin redirect")
+				}
+				http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+			}))
+			defer srv.Close()
+			var dst strings.Builder
+			err := invoiceTestClient(t, srv.URL).DownloadBillingPDF(t.Context(), "example", &dst)
+			if route == "metadata redirect" {
+				if err != nil && strings.Contains(err.Error(), "private") {
+					t.Error("metadata redirect exposed the signed URL")
+				}
+				if err == nil || received.Load() != 0 {
+					t.Errorf("followed metadata redirect: %v", err)
+				}
+			} else if err != nil || received.Load() != 1 || dst.String() != "%PDF-1.7\n%%EOF" {
+				t.Errorf("download = %q, err=%v", dst.String(), err)
+			}
+		})
+	}
+}

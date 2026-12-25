@@ -112,6 +112,9 @@ mf invoices create --dry-run --json '{"department_id":"...","billing_date":"2026
 # 請求書一覧
 mf invoices list --per-page 5
 
+# 請求書のPDFを保存（既存ファイルを置き換える場合だけ --overwrite を追加）
+mf invoices pdf <ID> --output invoice.pdf
+
 # 取引先・部署・品目の参照
 mf invoice-partners list
 mf invoice-departments list --partner-id <partner_id>
@@ -148,6 +151,7 @@ mf invoice-items list
 | `describe [resource]` | APIスキーマ表示（`--api accounting\|invoice` で切替） | o | | |
 | `invoices list` | 請求書一覧 | o | | |
 | `invoices get <ID>` | 請求書詳細 | | | |
+| `invoices pdf <ID> --output <path>` | 請求書PDFを保存し、保存先を標準出力に表示 | | | |
 | `invoices create` | 請求書ドラフト作成（POST `/invoice_template_billings`） | | o | o |
 | `invoices update <ID>` | 請求書更新 | | o | o |
 | `invoices delete <ID>` | 請求書削除 | | o | |

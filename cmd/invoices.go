@@ -27,6 +27,7 @@ func newInvoicesCmd(deps cmdDeps) *cobra.Command {
 
 	root.AddCommand(newInvoicesListCmd(deps))
 	root.AddCommand(newInvoicesGetCmd(deps))
+	root.AddCommand(newInvoicesPDFCmd(deps))
 	root.AddCommand(newInvoicesCreateCmd(deps))
 	root.AddCommand(newInvoicesUpdateCmd(deps))
 	root.AddCommand(newInvoicesDeleteCmd(deps))
