@@ -242,14 +242,40 @@ func (c *Client) refreshAndSave(ctx context.Context, token *auth.Token) (*auth.T
 	return newToken, nil
 }
 
-// buildRequest creates an HTTP request with the given parameters.
-func (c *Client) buildRequest(ctx context.Context, method, path string, query url.Values, body any) (*http.Request, error) {
+func (c *Client) requestURL(path string, query url.Values) (*url.URL, error) {
 	u, err := url.Parse(c.baseURL + path)
 	if err != nil {
 		return nil, fmt.Errorf("parsing URL: %w", err)
 	}
-	if query != nil {
-		u.RawQuery = query.Encode()
+	if query == nil {
+		return u, nil
+	}
+
+	values := make(url.Values, len(query))
+	for key, items := range query {
+		if (path == "/api/v3/journals" && (key == "account_id" || key == "transaction_ids")) ||
+			(path == "/api/v3/sub_accounts" && key == "account_id") {
+			for _, id := range items {
+				// Accounting IDs arrive escaped. PathUnescape preserves literal '+'.
+				raw, err := url.PathUnescape(id)
+				if err != nil {
+					return nil, fmt.Errorf("invalid URL escape in %s", key)
+				}
+				values.Add(key, raw)
+			}
+		} else {
+			values[key] = items
+		}
+	}
+	u.RawQuery = values.Encode()
+	return u, nil
+}
+
+// buildRequest creates an HTTP request with the given parameters.
+func (c *Client) buildRequest(ctx context.Context, method, path string, query url.Values, body any) (*http.Request, error) {
+	u, err := c.requestURL(path, query)
+	if err != nil {
+		return nil, err
 	}
 
 	var bodyReader io.Reader
@@ -314,12 +340,9 @@ func (c *Client) Delete(ctx context.Context, path string, body any) ([]byte, err
 // BuildRequest constructs a DryRunOutput without making any network calls.
 // For bodies containing "file_data" fields, base64 values are truncated.
 func (c *Client) BuildRequest(method, path string, query url.Values, body any) (*DryRunOutput, error) {
-	u, err := url.Parse(c.baseURL + path)
+	u, err := c.requestURL(path, query)
 	if err != nil {
-		return nil, fmt.Errorf("parsing URL: %w", err)
-	}
-	if query != nil {
-		u.RawQuery = query.Encode()
+		return nil, err
 	}
 
 	out := &DryRunOutput{
