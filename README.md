@@ -7,7 +7,9 @@
 
 [マネーフォワード クラウド会計](https://biz.moneyforward.com/accounting) と [マネーフォワード クラウド請求書](https://biz.moneyforward.com/invoice) のAPIを操作するコマンドラインツールです。
 
-> **Note:** リポジトリ名は `mf-cli` ですが、インストールされるバイナリ名は `mf` です。
+> このフォークは [beatinaniwa/mf-cli](https://github.com/beatinaniwa/mf-cli) への貢献用です。
+> Go、CI、Release のバッジは upstream の状態を示します。
+> フォーク独自のバイナリは配布しません。
 
 ## 特徴
 
@@ -23,19 +25,47 @@
 
 ## インストール
 
-### go install
+### フォークの特定のコミットを使う
+
+Go 1.26.1 以降と Git を用意し、次の例を Bash で実行します。
+別の変更を試す場合は、`rev` を[フォークの履歴](https://github.com/yutaro1985/mf-cli/commits/main/)から選んだコミットの完全な SHA に置き換えてください。
+
+```bash
+(
+  set -eu
+  git clone https://github.com/yutaro1985/mf-cli.git mf-cli-fork
+  cd mf-cli-fork
+  rev=223bd1baa5a272effa49e996e06ad8c269bb6717
+  git switch --detach "$rev"
+  test "$(git rev-parse HEAD)" = "$rev"
+  pkg=github.com/beatinaniwa/mf-cli/cmd
+  go build -o mf -ldflags "-X $pkg.version=yutaro1985-local -X $pkg.commit=$rev -X $pkg.date=$(date -u +%FT%TZ)" .
+  ./mf version
+)
+```
+
+`mf version yutaro1985-local` に続く `commit` が指定した SHA と一致することを確認してください。
+`built` はビルド時刻（UTC）です。
+同じ場所で `make build` を実行すると `mf` が上書きされ、表示は既定の `dev`、`none`、`unknown` に戻ります。
+
+以降の例の `mf` は、元のディレクトリから `./mf-cli-fork/mf` として実行します。
+既存の `mf` や `mf-cli` は残したまま、スクリプトでは実行ファイルのパスだけを切り替えます。
+元に戻すには以前のパスを指定してください。
+
+### upstream を使う場合
+
+以下の方法ではフォーク独自の変更は入りません。
+`go install` で生成されるコマンド名は `mf-cli` です（例: `mf-cli version`）。
 
 ```bash
 go install github.com/beatinaniwa/mf-cli@latest
 ```
 
-### バイナリダウンロード
-
-[GitHub Releases](https://github.com/beatinaniwa/mf-cli/releases) から各プラットフォーム向けのバイナリをダウンロードできます。
+[upstream の GitHub Releases](https://github.com/beatinaniwa/mf-cli/releases) では GoReleaser が生成した `mf` を配布しています。
 
 対応プラットフォーム: Linux / macOS / Windows（amd64 / arm64）
 
-### ソースからビルド
+upstream のソースからも `mf` をビルドできます。
 
 ```bash
 git clone https://github.com/beatinaniwa/mf-cli.git
@@ -264,6 +294,17 @@ make clean      # 成果物を削除
 ```
 
 詳細は [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
+
+### フォークの同期と差分の確認
+
+upstream への提案に import パスの一括変更が混ざらないよう、Go module 名は `github.com/beatinaniwa/mf-cli` のまま維持します。
+ビルド時の `-X` もこのパスを使います。
+[リリース用ワークフロー](.github/workflows/release.yml) は `v*` タグの push で動くため、フォークではリリースタグを push しません。
+
+1. `mf-cli-fork` 内で初回のみ `git remote add upstream https://github.com/beatinaniwa/mf-cli.git` を実行します。
+2. `git fetch upstream` と `git fetch origin` の後、`git log --left-right --oneline upstream/main...origin/main` で双方の変更を確認します。
+3. `git switch --no-track -c sync-upstream origin/main` で作業ブランチを作り、`git merge upstream/main` で取り込みます（ブランチ名は毎回未使用のものを選びます）。
+4. `git diff upstream/main...HEAD` でフォーク固有の差分を確認し、`make test` と `make lint` を通してからフォークの `main` 宛てに PR を作成します。
 
 ## ライセンス
 
