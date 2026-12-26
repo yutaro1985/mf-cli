@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/beatinaniwa/mf-cli/internal/config"
@@ -221,11 +223,20 @@ func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, []string, e
 	return RefreshIfNeeded(ctx, cfg, nil)
 }
 
+func isReadOnlyError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
 // RefreshIfNeeded returns credentials replaced during this call for response redaction.
 // A rejected request may only be replayed within its original login.
 func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (*Token, []string, error) {
 	fl, err := lockToken(ctx, cfg)
 	if err != nil {
+		if rejected == nil && isReadOnlyError(err) {
+			if stored, loadErr := LoadToken(cfg); loadErr == nil && stored.valid() {
+				return stored, nil, nil
+			}
+		}
 		return nil, nil, err
 	}
 	defer fl.Unlock()
@@ -240,7 +251,8 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 	unchanged := rejected != nil && token.Generation <= rejected.Generation &&
 		token.AccessToken == rejected.AccessToken && token.RefreshToken == rejected.RefreshToken &&
 		token.Expiry.Equal(rejected.Expiry)
-	if !token.valid() || unchanged {
+	needsRefresh := !token.valid() || unchanged
+	if needsRefresh {
 		updated, err := RefreshAccessToken(ctx, cfg, token)
 		if err != nil {
 			return nil, nil, err
@@ -252,14 +264,18 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 	} else if token.SessionID != "" && token.Generation != 0 {
 		return token, previous, nil
 	}
-	if token.SessionID == "" {
-		token.SessionID = rand.Text()
+	candidate := *token
+	if candidate.SessionID == "" {
+		candidate.SessionID = rand.Text()
 	}
-	if token.Generation == 0 {
-		token.Generation = 1
+	if candidate.Generation == 0 {
+		candidate.Generation = 1
 	}
-	if err := saveTokenLocked(cfg, token); err != nil {
+	if err := saveTokenLocked(cfg, &candidate); err != nil {
+		if rejected == nil && !needsRefresh && isReadOnlyError(err) && token.valid() {
+			return token, nil, nil
+		}
 		return nil, nil, fmt.Errorf("saving token: %w", err)
 	}
-	return token, previous, nil
+	return &candidate, previous, nil
 }

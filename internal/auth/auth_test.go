@@ -1189,3 +1189,61 @@ func TestRefreshIfNeeded_SessionLock(t *testing.T) {
 		t.Fatal("login reused session")
 	}
 }
+
+func TestGetValidToken_ReadOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, tc := range []struct {
+		name          string
+		lock, expired bool
+	}{
+		{"no lock", false, false}, {"existing lock", true, false}, {"expired", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir()}
+			path := TokenPath(cfg)
+			token := Token{AccessToken: "valid", RefreshToken: "opaque"}
+			if !tc.expired {
+				token.Expiry = time.Now().Add(time.Hour)
+			}
+			data, err := json.Marshal(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.lock {
+				if err := os.WriteFile(path+".lock", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(cfg.ConfigDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(cfg.ConfigDir, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			got, _, err := GetValidToken(t.Context(), cfg)
+			if tc.expired {
+				if !errors.Is(err, os.ErrPermission) || got != nil {
+					t.Error("expected lock permission failure")
+				}
+			} else {
+				if err != nil || got.SessionID != "" || got.Generation != 0 || got.AccessToken != "valid" {
+					t.Fatalf("expected unchanged legacy token: %v", err)
+				}
+				if _, _, err := RefreshIfNeeded(t.Context(), cfg, got); err == nil {
+					t.Error("accepted unidentified session")
+				}
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != string(data) {
+				t.Error("token changed")
+			}
+		})
+	}
+}

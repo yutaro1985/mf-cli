@@ -1455,3 +1455,104 @@ func TestDo_401ReusesShorterLegacyExpiry(t *testing.T) {
 		t.Fatal("shorter valid expiry not reused")
 	}
 }
+
+func TestDo_RedactsHTMLAfterRefresh(t *testing.T) {
+	for _, encoded := range []string{
+		"new&#43;token&#x2f;&#61;", "refresh&amp;value",
+		url.QueryEscape("new&#x2b;token/="), `refresh\u0026#38;value`,
+	} {
+		cfg := saveTestToken(t, "old")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				fmt.Fprint(w, `{"access_token":"new+token/=","refresh_token":"refresh&value","expires_in":3600}`)
+				return
+			}
+			if r.Header.Get("Authorization") == "Bearer old" {
+				w.WriteHeader(401)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer new+token/=" {
+				t.Error("unexpected replay token")
+			}
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(403)
+			fmt.Fprintf(w, "<p>%s</p>", encoded)
+		}))
+		cfg.BaseURL = srv.URL
+		restore := auth.OverrideTokenURL(srv.URL + "/token")
+		err := checkPrivateError(t, func() error {
+			defer srv.Close()
+			defer restore()
+			_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+			var e *APIError
+			if errors.As(err, &e) {
+				output.PrintError(os.Stderr, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+			}
+			return err
+		}, "new+token/=", "refresh&value", "new&#", "refresh&amp;", "new%26", "refresh\\u0026")
+		var e *APIError
+		if !errors.As(err, &e) || e.RawResponse != "" || len(e.Errors) != 0 || err.Error() != "API error 403" {
+			t.Error("expected status only")
+		}
+	}
+}
+
+func TestDo_ReadOnlyLegacyToken(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == "/token" {
+			t.Error("unexpected refresh")
+			w.WriteHeader(400)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer old" {
+			t.Error("unexpected token")
+		}
+		if r.URL.Path == "/denied" {
+			w.WriteHeader(401)
+			return
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	defer srv.Close()
+	defer auth.OverrideTokenURL(srv.URL + "/token")()
+	cfg.BaseURL = srv.URL
+	data, err := json.Marshal(auth.Token{AccessToken: "old", RefreshToken: "opaque", Expiry: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := auth.TokenPath(cfg)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfg.ConfigDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(cfg.ConfigDir, 0700); err != nil {
+			t.Error(err)
+		}
+	})
+	client := NewClient(cfg, false)
+	body, err := client.Get(t.Context(), "/", nil)
+	if err != nil || string(body) != "ok" {
+		t.Errorf("read-only GET failed: %v", err)
+	}
+	_, err = client.Get(t.Context(), "/denied", nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 401 || requests.Load() != 2 {
+		t.Error("expected 401 without refresh or replay")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(data) {
+		t.Error("read-only token changed")
+	}
+	if _, err := os.Stat(path + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Error("unexpected lock file")
+	}
+}

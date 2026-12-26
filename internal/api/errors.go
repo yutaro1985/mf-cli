@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"regexp"
 	"strconv"
 	"strings"
@@ -112,6 +113,9 @@ func containsSecret(s string, secrets []string) bool {
 			return true
 		}
 		v := cur.value
+		if strings.Contains(v, "&") && !add(html.UnescapeString(v)) {
+			return true
+		}
 		if strings.Contains(v, "%") && !add(permissivePercentDecode(v)) {
 			return true
 		}
