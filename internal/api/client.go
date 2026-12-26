@@ -150,6 +150,10 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			delay *= backoffFactor
 			continue
 		}
+		if isMarkup(resp.Header.Get("Content-Type")) {
+			return nil, &APIError{StatusCode: status}
+		}
+		secrets = secrets.withBase64()
 		apiErr := parseErrorResponse(status, respBody, secrets)
 		if rateLimited && method != http.MethodGet {
 			apiErr.Operation = "rate limited (429)"

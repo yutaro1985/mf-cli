@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1554,5 +1555,68 @@ func TestDo_ReadOnlyLegacyToken(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".lock"); !errors.Is(err, os.ErrNotExist) {
 		t.Error("unexpected lock file")
+	}
+}
+
+func TestDo_RedactsSplitCredentials(t *testing.T) {
+	const structured = "application/json"
+	for _, tc := range []struct {
+		name, media, body string
+		safe              bool
+	}{
+		{"html", "text/html; charset=utf-8", "new&#43;<wbr>token/=", false},
+		{"xml", "application/xml", "proxy failure", false},
+		{"missing type", "text/plain", "proxy <!-- comment --> <div>failure</div>", false},
+		{"tag", structured, "new&#43;<wbr>token/=", false},
+		{"comment", structured, "o<!--hidden-->ld-token", false},
+		{"split", structured, "new+to\n k\u200ben/=", false},
+		{"span", structured, "ref<span>resh</span>&amp;value", false},
+		{"base64", structured, base64.StdEncoding.EncodeToString([]byte("Bearer new+token/=")), false},
+		{"base64url", structured, base64.RawURLEncoding.EncodeToString([]byte("old-token")), false},
+		{"inequality", "text/plain", "a < b", true},
+		{"quota", "text/plain", "[quota] limit reached", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "old-token")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					fmt.Fprint(w, `{"access_token":"new+token/=","refresh_token":"refresh&value","expires_in":3600}`)
+					return
+				}
+				if r.Header.Get("Authorization") == "Bearer old-token" {
+					w.WriteHeader(401)
+					return
+				}
+				w.Header().Set("Content-Type", tc.media)
+				w.WriteHeader(403)
+				if tc.media == structured {
+					fmt.Fprintf(w, `{"errors":[{"code":"denied","message":%q}]}`, tc.body)
+					return
+				}
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+				var e *APIError
+				if errors.As(err, &e) {
+					output.PrintError(os.Stderr, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+				}
+				return err
+			}, "old-token", "new+token/=", "refresh&value", "denied")
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 403 {
+				t.Fatal("expected 403")
+			}
+			if tc.safe {
+				if e.RawResponse != tc.body {
+					t.Error("safe text discarded")
+				}
+			} else if e.RawResponse != "" || len(e.Errors) != 0 || err.Error() != "API error 403" {
+				t.Error("expected status only")
+			}
+		})
 	}
 }

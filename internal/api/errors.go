@@ -2,12 +2,14 @@ package api
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/beatinaniwa/mf-cli/internal/model"
 )
@@ -43,7 +45,7 @@ func (e *APIError) Error() string {
 // It tries the MoneyForward shape (`{"errors":[{"code":..,"message":..}]}`)
 // first and falls back to the OAuth-style shape used by 401/403 token
 // errors (`{"error":"insufficient_scope","error_description":"...",
-// "error_uri":"..."}`). Anything else is preserved verbatim in
+// "error_uri":"..."}`). Other non-markup bodies are preserved in
 // RawResponse.
 func ParseErrorResponse(statusCode int, body []byte) *APIError {
 	return parseErrorResponse(statusCode, body, nil)
@@ -51,7 +53,30 @@ func ParseErrorResponse(statusCode int, body []byte) *APIError {
 
 type responseSecrets []string
 
+func (secrets responseSecrets) withBase64() responseSecrets {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		for _, value := range []string{secret, "Bearer " + secret} {
+			// Unpadded variants are also substrings of the padded encodings.
+			secrets = append(secrets, base64.RawStdEncoding.EncodeToString([]byte(value)), base64.RawURLEncoding.EncodeToString([]byte(value)))
+		}
+	}
+	return secrets
+}
+
+func isMarkup(contentType string) bool {
+	media, _, _ := strings.Cut(contentType, ";")
+	switch strings.ToLower(strings.TrimSpace(media)) {
+	case "text/html", "application/xhtml+xml", "text/xml", "application/xml":
+		return true
+	}
+	return false
+}
+
 var (
+	markup        = regexp.MustCompile(`(?s)<!--.*?-->|</?[a-zA-Z!][a-zA-Z0-9:-]*(?:\s[^>]*)?/?>`)
 	percentEscape = regexp.MustCompile(`%[[:xdigit:]]{2}`)
 	jsonEscape    = regexp.MustCompile(`(?:\\(?:u[[:xdigit:]]{4}|["\\/bfnrt]))+`)
 )
@@ -95,8 +120,14 @@ func containsSecret(s string, secrets []string) bool {
 	seen := map[string]bool{s: true}
 	for i := 0; i < len(queue); i++ {
 		cur := queue[i]
+		compact := strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, cur.value)
 		for _, secret := range secrets {
-			if secret != "" && strings.Contains(cur.value, secret) {
+			if secret != "" && (strings.Contains(cur.value, secret) || strings.Contains(compact, secret)) {
 				return true
 			}
 		}
@@ -113,6 +144,9 @@ func containsSecret(s string, secrets []string) bool {
 			return true
 		}
 		v := cur.value
+		if strings.Contains(v, "<") && !add(markup.ReplaceAllString(v, "")) {
+			return true
+		}
 		if strings.Contains(v, "&") && !add(html.UnescapeString(v)) {
 			return true
 		}
@@ -169,7 +203,7 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 		ErrorURI         string `json:"error_uri"`
 	}
 	if err := json.Unmarshal(body, &oauth); err != nil || (oauth.Error == "" && oauth.ErrorDescription == "") {
-		if secrets.contains(apiErr.RawResponse) {
+		if markup.Match(body) || secrets.contains(apiErr.RawResponse) {
 			return redactedError(apiErr)
 		}
 		return apiErr

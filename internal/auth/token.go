@@ -78,7 +78,11 @@ func SaveNewSessionToken(ctx context.Context, cfg *config.Config, token *Token) 
 	session := *token
 	session.SessionID = rand.Text()
 	session.Generation = 1
-	return saveTokenLocked(cfg, &session)
+	tmp, err := createTokenTemp(cfg)
+	if err != nil {
+		return err
+	}
+	return saveTokenLocked(cfg, &session, tmp)
 }
 
 func RemoveToken(ctx context.Context, cfg *config.Config) error {
@@ -90,19 +94,30 @@ func RemoveToken(ctx context.Context, cfg *config.Config) error {
 	return os.Remove(TokenPath(cfg))
 }
 
-func saveTokenLocked(cfg *config.Config, token *Token) error {
-	dir := cfg.ConfigDir
+func createTokenTemp(cfg *config.Config) (*os.File, error) {
+	if err := os.MkdirAll(cfg.ConfigDir, 0700); err != nil {
+		return nil, fmt.Errorf("creating config dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(cfg.ConfigDir, "token.json.tmp-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating temporary token file: %w", err)
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		os.Remove(tmp.Name())
+		return nil, fmt.Errorf("setting token permissions: %w", err)
+	}
+	return tmp, nil
+}
+
+// saveTokenLocked takes ownership of the reserved file.
+func saveTokenLocked(cfg *config.Config, token *Token, tmp *os.File) error {
+	defer os.Remove(tmp.Name())
 	data, err := json.MarshalIndent(token, "", "  ")
 	if err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("marshaling token: %w", err)
 	}
-
-	path := TokenPath(cfg)
-	tmp, err := os.CreateTemp(dir, "token.json.tmp-*")
-	if err != nil {
-		return fmt.Errorf("creating temporary token file: %w", err)
-	}
-	defer os.Remove(tmp.Name())
 	_, writeErr := tmp.Write(data)
 	closeErr := tmp.Close()
 	if writeErr != nil {
@@ -111,7 +126,7 @@ func saveTokenLocked(cfg *config.Config, token *Token) error {
 	if closeErr != nil {
 		return fmt.Errorf("closing temporary token file: %w", closeErr)
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := os.Rename(tmp.Name(), TokenPath(cfg)); err != nil {
 		return fmt.Errorf("renaming token file: %w", err)
 	}
 	return nil
@@ -252,17 +267,28 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		token.AccessToken == rejected.AccessToken && token.RefreshToken == rejected.RefreshToken &&
 		token.Expiry.Equal(rejected.Expiry)
 	needsRefresh := !token.valid() || unchanged
+	if !needsRefresh && token.SessionID != "" && token.Generation != 0 {
+		return token, nil, nil
+	}
+	// A refresh may invalidate the old credentials. Reserve the replacement first.
+	tmp, err := createTokenTemp(cfg)
+	if err != nil {
+		if rejected == nil && !needsRefresh && isReadOnlyError(err) && token.valid() {
+			return token, nil, nil
+		}
+		return nil, nil, err
+	}
 	if needsRefresh {
 		updated, err := RefreshAccessToken(ctx, cfg, token)
 		if err != nil {
+			_ = tmp.Close()
+			os.Remove(tmp.Name())
 			return nil, nil, err
 		}
 		previous = []string{token.AccessToken, token.RefreshToken}
 		updated.SessionID = token.SessionID
 		updated.Generation = token.Generation + 1
 		token = updated
-	} else if token.SessionID != "" && token.Generation != 0 {
-		return token, previous, nil
 	}
 	candidate := *token
 	if candidate.SessionID == "" {
@@ -271,7 +297,7 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 	if candidate.Generation == 0 {
 		candidate.Generation = 1
 	}
-	if err := saveTokenLocked(cfg, &candidate); err != nil {
+	if err := saveTokenLocked(cfg, &candidate, tmp); err != nil {
 		if rejected == nil && !needsRefresh && isReadOnlyError(err) && token.valid() {
 			return token, nil, nil
 		}

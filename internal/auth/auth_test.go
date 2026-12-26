@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1243,6 +1244,82 @@ func TestGetValidToken_ReadOnly(t *testing.T) {
 			after, err := os.ReadFile(path)
 			if err != nil || string(after) != string(data) {
 				t.Error("token changed")
+			}
+		})
+	}
+}
+
+func TestRefreshIfNeeded_ReadOnlyExistingLock(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, tc := range []struct {
+		name             string
+		legacy, rejected bool
+	}{
+		{"expired", false, false}, {"legacy expired", true, false},
+		{"401", false, true}, {"legacy 401", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+			token := &Token{AccessToken: "old", RefreshToken: "opaque"}
+			if tc.rejected {
+				token.Expiry = time.Now().Add(time.Hour)
+			}
+			if err := SaveToken(cfg, token); err != nil {
+				t.Fatal(err)
+			}
+			path := TokenPath(cfg)
+			if tc.legacy {
+				data, err := json.Marshal(token)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path + ".lock"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(cfg.ConfigDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(cfg.ConfigDir, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				fmt.Fprint(w, `{"access_token":"new","refresh_token":"rotated","expires_in":3600}`)
+			}))
+			defer srv.Close()
+			defer OverrideTokenURL(srv.URL)()
+			var rejected *Token
+			if tc.rejected {
+				rejected, _, err = GetValidToken(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := RefreshIfNeeded(t.Context(), cfg, rejected); err == nil {
+				t.Error("expected refresh failure")
+			}
+			if n := calls.Load(); n != 0 {
+				t.Errorf("refresh calls = %d, want 0", n)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(before) != string(after) {
+				t.Error("saved contents changed")
+			}
+			if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 2 {
+				t.Error("unexpected temporary file")
 			}
 		})
 	}
