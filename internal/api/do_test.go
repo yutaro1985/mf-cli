@@ -584,3 +584,80 @@ func TestDelete_CallsDo(t *testing.T) {
 		t.Errorf("body = %s", body)
 	}
 }
+
+func TestDo_Concurrent401AndExpiry(t *testing.T) {
+	cfg := saveTestToken(t, "old")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var refreshes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			refreshes.Add(1)
+			if r.FormValue("refresh_token") != "latest" {
+				t.Error("used stale refresh token")
+			}
+			fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer old":
+			arrived <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case "Bearer fresh":
+			fmt.Fprint(w, "ok")
+		default:
+			t.Error("unexpected authorization")
+		}
+	}))
+	defer srv.Close()
+	defer auth.OverrideTokenURL(srv.URL + "/token")()
+	cfg.BaseURL = srv.URL
+	c := NewClient(cfg, false)
+	results := make(chan error, 4)
+	get := func() {
+		body, err := c.Get(ctx, "/resource", nil)
+		if err == nil && string(body) != "ok" {
+			err = errors.New("missing replay")
+		}
+		results <- err
+	}
+	for range 2 {
+		go get()
+	}
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "expired", RefreshToken: "latest"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		go get()
+	}
+	close(release)
+	for range 4 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if n := refreshes.Load(); n != 1 {
+		t.Errorf("refresh calls = %d, want 1", n)
+	}
+	saved, err := auth.LoadToken(cfg)
+	if err != nil || saved.AccessToken != "fresh" || saved.RefreshToken != "rotated" {
+		t.Error("rotation not persisted")
+	}
+	get()
+	if err := <-results; err != nil {
+		t.Error(err)
+	}
+}
