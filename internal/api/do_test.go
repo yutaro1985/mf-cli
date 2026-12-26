@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -793,5 +794,107 @@ func TestDo_RedactsReplayError(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 || strings.Contains(fmt.Sprintf("%#v", apiErr), "private-") {
 		t.Fatal("expected sanitized replay error")
+	}
+}
+
+func checkPrivateError(t *testing.T, call func() error) error {
+	t.Helper()
+	log, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stderr
+	os.Stderr = log
+	defer func() {
+		os.Stderr = original
+		if closeErr := log.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}()
+	err = call()
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if strings.Contains(cause.Error(), "private-") || strings.Contains(fmt.Sprintf("%#v", cause), "private-") {
+			t.Fatal("credential in error chain")
+		}
+	}
+	output, readErr := os.ReadFile(log.Name())
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && !strings.Contains(string(output), "[DEBUG]") {
+		t.Fatal("expected debug output")
+	}
+	if strings.Contains(string(output), "private-") {
+		t.Fatal("credential on stderr")
+	}
+	return err
+}
+
+func TestDo_RedactsRequestFailures(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	for _, tc := range []struct{ name, method, path string }{
+		{"parse", http.MethodGet, "/%zz?access_token=private-query"},
+		{"build", "bad private-method", "/"},
+		{"transport", http.MethodGet, "/?client_secret=private-query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "private-access")
+			cfg.BaseURL = strings.Replace(srv.URL, "://", "://private-user:private-pass@", 1)
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Do(t.Context(), tc.method, tc.path, nil, nil)
+				return err
+			})
+			if errors.Unwrap(err) != nil {
+				t.Error("unexpected wrapped request error")
+			}
+		})
+	}
+}
+
+func TestDo_ReplayPreservesScopeCode(t *testing.T) {
+	for _, tc := range []struct{ code, body string }{
+		{"insufficient_scope", `{"error":"insufficient_scope","error_description":"private-access private-secret","error_uri":"private-uri"}`},
+		{"invalid_scope", `{"errors":[{"code":"invalid_scope","message":"private-next"}]}`},
+		{"", `{"error":"private-unknown","error_description":"insufficient_scope"}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				fmt.Fprint(w, `{"access_token":"private-next","refresh_token":"private-rotated","expires_in":3600}`)
+				return
+			}
+			if r.Header.Get("Authorization") == "Bearer private-access" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="private-header"`)
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, tc.body)
+		}))
+		cfg := saveTestToken(t, "private-access")
+		cfg.BaseURL = srv.URL
+		cfg.ClientSecret = "private-secret"
+		restore := auth.OverrideTokenURL(srv.URL + "/token")
+		err := checkPrivateError(t, func() error {
+			defer srv.Close()
+			defer restore()
+			_, err := NewClient(cfg, true).Get(t.Context(), "/?access_token=private-query", nil)
+			return err
+		})
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != 403 || apiErr.RawResponse != "" {
+			t.Fatal("expected sanitized 403")
+		}
+		if tc.code == "" {
+			if len(apiErr.Errors) != 0 {
+				t.Error("unexpected scope signal")
+			}
+		} else if len(apiErr.Errors) != 1 || apiErr.Errors[0].Code != tc.code || apiErr.Errors[0].Message != "" {
+			t.Errorf("expected only %s", tc.code)
+		}
 	}
 }

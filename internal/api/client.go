@@ -14,6 +14,7 @@ import (
 
 	"github.com/beatinaniwa/mf-cli/internal/auth"
 	"github.com/beatinaniwa/mf-cli/internal/config"
+	"github.com/beatinaniwa/mf-cli/internal/model"
 )
 
 const (
@@ -115,7 +116,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			return respBody, nil
 		}
 		if refreshed {
-			return nil, &APIError{StatusCode: status}
+			return nil, replayError(status, respBody)
 		}
 		if status == http.StatusUnauthorized {
 			token, err = auth.RefreshIfNeeded(ctx, c.cfg, token.AccessToken)
@@ -165,10 +166,22 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
+func replayError(status int, body []byte) *APIError {
+	safe := &APIError{StatusCode: status}
+	for _, detail := range ParseErrorResponse(status, body).Errors {
+		switch detail.Code {
+		case "insufficient_scope", "invalid_scope":
+			safe.Errors = []model.ErrorDetail{{Code: detail.Code}}
+			return safe
+		}
+	}
+	return safe
+}
+
 func (c *Client) requestURL(path string, query url.Values) (*url.URL, error) {
 	u, err := url.Parse(c.baseURL + path)
 	if err != nil {
-		return nil, fmt.Errorf("parsing URL: %w", err)
+		return nil, fmt.Errorf("parsing URL failed")
 	}
 	if query == nil {
 		return u, nil
@@ -205,14 +218,14 @@ func (c *Client) buildRequest(ctx context.Context, method, path string, query ur
 	if body != nil {
 		jsonBytes, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("marshaling request body: %w", err)
+			return nil, fmt.Errorf("marshaling request body failed")
 		}
 		bodyReader = bytes.NewBuffer(jsonBytes)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, fmt.Errorf("creating request failed")
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -276,7 +289,7 @@ func (c *Client) BuildRequest(method, path string, query url.Values, body any) (
 	if body != nil {
 		jsonBytes, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("marshaling request body: %w", err)
+			return nil, fmt.Errorf("marshaling request body failed")
 		}
 		jsonBytes = truncateFileData(jsonBytes)
 		out.Body = json.RawMessage(jsonBytes)

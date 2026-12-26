@@ -42,6 +42,9 @@ func TokenPath(cfg *config.Config) string {
 
 // SaveToken writes a token to disk atomically with restricted permissions.
 func SaveToken(cfg *config.Config, token *Token) error {
+	if !token.validCredentials() {
+		return fmt.Errorf("invalid token credentials")
+	}
 	dir := cfg.ConfigDir
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
@@ -91,12 +94,28 @@ func (t *Token) IsExpired() bool {
 	return t.Expiry.Before(time.Now().Add(expiryBuffer))
 }
 
-func (t *Token) valid() bool { return strings.TrimSpace(t.AccessToken) != "" && !t.IsExpired() }
+func validCredential(value string) bool {
+	for _, r := range value {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return value != ""
+}
+
+func (t *Token) validCredentials() bool {
+	return t != nil && validCredential(t.AccessToken) && (t.RefreshToken == "" || validCredential(t.RefreshToken))
+}
+
+func (t *Token) valid() bool { return t.validCredentials() && !t.IsExpired() }
 
 // RefreshAccessToken exchanges a refresh token for a new access token.
 func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (*Token, error) {
 	if err := cfg.RequireClientID(); err != nil {
 		return nil, fmt.Errorf("cannot refresh token: %w", err)
+	}
+	if !validCredential(token.RefreshToken) {
+		return nil, fmt.Errorf("invalid refresh token")
 	}
 	data := url.Values{
 		"grant_type":    {"refresh_token"},
@@ -143,11 +162,11 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 		return nil, fmt.Errorf("invalid refresh response")
 	}
 	newToken.SetExpiryFromExpiresIn()
-	if !newToken.valid() {
-		return nil, fmt.Errorf("missing or expired access token")
-	}
 	if newToken.RefreshToken == "" {
 		newToken.RefreshToken = token.RefreshToken
+	}
+	if !newToken.valid() {
+		return nil, fmt.Errorf("invalid or expired token response")
 	}
 	if len(newToken.Scopes) == 0 {
 		newToken.Scopes = token.Scopes

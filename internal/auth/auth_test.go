@@ -997,6 +997,11 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 		status int
 		body   string
 	}{
+		{200, `{"access_token":"private-\r\n","expires_in":3600}`},
+		{200, `{"access_token":"private-\u0000","expires_in":3600}`},
+		{200, `{"access_token":"private-\u007f","expires_in":3600}`},
+		{200, `{"access_token":"private-new","refresh_token":"private-\t","expires_in":3600}`},
+		{200, `{"access_token":"private-new","refresh_token":"   ","expires_in":3600}`},
 		{400, "private-access private-refresh private-secret private-body"},
 		{200, `{"expiry":"private-body"}`},
 		{200, `{"refresh_token":"private-body","expires_in":3600}`},
@@ -1058,7 +1063,7 @@ func TestSaveToken_FailureKeepsPreviousContents(t *testing.T) {
 	if err := SaveToken(cfg, &Token{AccessToken: "original", Expiry: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveToken(cfg, &Token{Expiry: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}); err == nil {
+	if err := SaveToken(cfg, &Token{AccessToken: "valid", Expiry: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}); err == nil {
 		t.Fatal("expected serialization failure")
 	}
 	saved, err := LoadToken(cfg)
@@ -1067,5 +1072,24 @@ func TestSaveToken_FailureKeepsPreviousContents(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 1 {
 		t.Fatal("temporary file left behind")
+	}
+}
+
+func TestSaveToken_RejectsInvalidCredentials(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	if err := SaveToken(cfg, &Token{AccessToken: "original", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"   ", "private-\r", "private-\n", "private-\x00", "private-\x7f", "private-\t"} {
+		for _, token := range []*Token{{AccessToken: value}, {AccessToken: "new", RefreshToken: value}} {
+			err := SaveToken(cfg, token)
+			if err == nil || strings.Contains(err.Error(), "private-") {
+				t.Fatal("expected safe rejection")
+			}
+			saved, err := LoadToken(cfg)
+			if err != nil || saved.AccessToken != "original" {
+				t.Fatal("invalid credentials replaced saved token")
+			}
+		}
 	}
 }
