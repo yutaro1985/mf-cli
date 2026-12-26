@@ -115,8 +115,8 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			}
 			return respBody, nil
 		}
-		if refreshed {
-			return nil, replayError(status, respBody)
+		if refreshed || status == http.StatusForbidden {
+			return nil, redactedError(ParseErrorResponse(status, respBody))
 		}
 		if status == http.StatusUnauthorized {
 			token, err = auth.RefreshIfNeeded(ctx, c.cfg, token.AccessToken)
@@ -124,7 +124,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				return nil, &APIError{StatusCode: status}
+				return nil, redactedError(ParseErrorResponse(status, respBody))
 			}
 			refreshed = true
 			continue
@@ -153,7 +153,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			"access_token", "refresh_token", "client_secret", "Bearer ", "Basic ",
 		} {
 			if secret != "" && (strings.Contains(message, secret) || strings.Contains(apiErr.RawResponse, secret)) {
-				return nil, &APIError{StatusCode: status}
+				return nil, redactedError(apiErr)
 			}
 		}
 		if rateLimited && method != http.MethodGet {
@@ -166,9 +166,9 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
-func replayError(status int, body []byte) *APIError {
-	safe := &APIError{StatusCode: status}
-	for _, detail := range ParseErrorResponse(status, body).Errors {
+func redactedError(apiErr *APIError) *APIError {
+	safe := &APIError{StatusCode: apiErr.StatusCode}
+	for _, detail := range apiErr.Errors {
 		switch detail.Code {
 		case "insufficient_scope", "invalid_scope":
 			safe.Errors = []model.ErrorDetail{{Code: detail.Code}}

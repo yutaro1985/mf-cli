@@ -1093,3 +1093,48 @@ func TestSaveToken_RejectsInvalidCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveToken_BearerSyntax(t *testing.T) {
+	for _, tc := range []struct {
+		access string
+		valid  bool
+	}{
+		{"bad,token", false}, {"bad=token", false}, {"=token", false}, {"==", false},
+		{"eyJhbGciOiJIUzI1NiJ9.e30.signature", true}, {"Ab09-_~", true}, {"a+/=", true}, {"aA==", true},
+	} {
+		cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+		original := &Token{AccessToken: "old", RefreshToken: "opaque,=value", Expiry: time.Now().Add(time.Hour)}
+		if err := SaveToken(cfg, original); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(TokenPath(cfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.FormValue("refresh_token") != original.RefreshToken {
+				t.Error("opaque refresh token changed")
+			}
+			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"new,=value","expires_in":3600}`, tc.access)
+		}))
+		restore := OverrideTokenURL(srv.URL)
+		_, refreshErr := RefreshIfNeeded(t.Context(), cfg, "old")
+		restore()
+		srv.Close()
+		if (refreshErr == nil) != tc.valid {
+			t.Error("unexpected refresh result")
+		}
+		after, err := os.ReadFile(TokenPath(cfg))
+		if err != nil || (!tc.valid && string(before) != string(after)) {
+			t.Fatal("refresh damaged saved credentials")
+		}
+		saveErr := SaveToken(cfg, &Token{AccessToken: tc.access, RefreshToken: "new,=value"})
+		if (saveErr == nil) != tc.valid {
+			t.Error("unexpected save result")
+		}
+		after, err = os.ReadFile(TokenPath(cfg))
+		if err != nil || (!tc.valid && string(before) != string(after)) {
+			t.Fatal("direct save damaged credentials")
+		}
+	}
+}

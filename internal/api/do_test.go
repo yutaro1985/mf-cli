@@ -898,3 +898,62 @@ func TestDo_ReplayPreservesScopeCode(t *testing.T) {
 		}
 	}
 }
+
+func TestDo_RedactsScopeErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expired bool
+		status  int
+		code    string
+	}{
+		{"initial", false, 403, "insufficient_scope"},
+		{"expired", true, 403, "insufficient_scope"},
+		{"refresh failure", false, 401, "invalid_scope"},
+		{"description only", false, 403, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "private-old")
+			if tc.expired {
+				if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "private-old", RefreshToken: "private-refresh"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var refreshes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					refreshes.Add(1)
+					if tc.status == 401 {
+						http.Error(w, "private-failure", 400)
+						return
+					}
+					fmt.Fprint(w, `{"access_token":"private-new","expires_in":3600}`)
+					return
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer realm="private-header"`)
+				w.WriteHeader(tc.status)
+				fmt.Fprintf(w, `{"error":%q,"error_description":"Bearer token private-secret requires more scopes for access_token insufficient_scope"}`, tc.code)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+				return err
+			})
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status || apiErr.RawResponse != "" {
+				t.Fatal("expected sanitized API error")
+			}
+			if tc.code == "" {
+				if len(apiErr.Errors) != 0 {
+					t.Fatal("description triggered scope hint")
+				}
+			} else if len(apiErr.Errors) != 1 || apiErr.Errors[0].Code != tc.code || apiErr.Errors[0].Message != "" {
+				t.Errorf("expected only %s", tc.code)
+			}
+			if (tc.expired || tc.status == 401) != (refreshes.Load() == 1) {
+				t.Error("unexpected refresh count")
+			}
+		})
+	}
+}

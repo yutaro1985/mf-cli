@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -94,7 +95,10 @@ func (t *Token) IsExpired() bool {
 	return t.Expiry.Before(time.Now().Add(expiryBuffer))
 }
 
-func validCredential(value string) bool {
+// RFC 6750 section 2.1 permits padding only at the end of a b64token.
+var bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+
+func validRefreshToken(value string) bool {
 	for _, r := range value {
 		if r < 0x21 || r > 0x7e {
 			return false
@@ -104,7 +108,7 @@ func validCredential(value string) bool {
 }
 
 func (t *Token) validCredentials() bool {
-	return t != nil && validCredential(t.AccessToken) && (t.RefreshToken == "" || validCredential(t.RefreshToken))
+	return t != nil && bearerToken.MatchString(t.AccessToken) && (t.RefreshToken == "" || validRefreshToken(t.RefreshToken))
 }
 
 func (t *Token) valid() bool { return t.validCredentials() && !t.IsExpired() }
@@ -114,7 +118,7 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 	if err := cfg.RequireClientID(); err != nil {
 		return nil, fmt.Errorf("cannot refresh token: %w", err)
 	}
-	if !validCredential(token.RefreshToken) {
+	if !validRefreshToken(token.RefreshToken) {
 		return nil, fmt.Errorf("invalid refresh token")
 	}
 	data := url.Values{
