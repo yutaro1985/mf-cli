@@ -979,7 +979,7 @@ func TestSaveToken_AtomicReplacement(t *testing.T) {
 	if err := SaveToken(cfg, old); err == nil {
 		t.Fatal("expected rename failure")
 	}
-	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 3 {
+	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 4 {
 		t.Fatal("temporary file leaked or existing file removed")
 	}
 }
@@ -987,6 +987,10 @@ func TestSaveToken_AtomicReplacement(t *testing.T) {
 func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test", ClientSecret: "private-secret"}
 	if err := SaveToken(cfg, &Token{AccessToken: "private-access", RefreshToken: "private-refresh", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := LoadToken(cfg)
+	if err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.ReadFile(TokenPath(cfg))
@@ -1012,7 +1016,7 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 			fmt.Fprint(w, tc.body)
 		}))
 		restore := OverrideTokenURL(srv.URL)
-		_, err := RefreshIfNeeded(t.Context(), cfg, "private-access")
+		_, err := RefreshIfNeeded(t.Context(), cfg, rejected)
 		restore()
 		srv.Close()
 		if err == nil {
@@ -1070,7 +1074,7 @@ func TestSaveToken_FailureKeepsPreviousContents(t *testing.T) {
 	if err != nil || saved.AccessToken != "original" {
 		t.Fatal("previous token lost")
 	}
-	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 1 {
+	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 2 {
 		t.Fatal("temporary file left behind")
 	}
 }
@@ -1107,6 +1111,10 @@ func TestSaveToken_BearerSyntax(t *testing.T) {
 		if err := SaveToken(cfg, original); err != nil {
 			t.Fatal(err)
 		}
+		rejected, err := LoadToken(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		before, err := os.ReadFile(TokenPath(cfg))
 		if err != nil {
 			t.Fatal(err)
@@ -1118,7 +1126,7 @@ func TestSaveToken_BearerSyntax(t *testing.T) {
 			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"new,=value","expires_in":3600}`, tc.access)
 		}))
 		restore := OverrideTokenURL(srv.URL)
-		_, refreshErr := RefreshIfNeeded(t.Context(), cfg, "old")
+		_, refreshErr := RefreshIfNeeded(t.Context(), cfg, rejected)
 		restore()
 		srv.Close()
 		if (refreshErr == nil) != tc.valid {
@@ -1136,5 +1144,48 @@ func TestSaveToken_BearerSyntax(t *testing.T) {
 		if err != nil || (!tc.valid && string(before) != string(after)) {
 			t.Fatal("direct save damaged credentials")
 		}
+	}
+}
+
+func TestRefreshIfNeeded_SessionLock(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+	legacy := &Token{AccessToken: "old", RefreshToken: "opaque", Expiry: time.Now().Add(time.Hour)}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(TokenPath(cfg), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := GetValidToken(t.Context(), cfg)
+	if err != nil || initial.SessionID == "" {
+		t.Fatal("legacy session not identified")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, change := range []func(context.Context) error{
+			func(ctx context.Context) error { return SaveNewSessionToken(ctx, cfg, legacy) },
+			func(ctx context.Context) error { return RemoveToken(ctx, cfg) },
+		} {
+			ctx, cancel := context.WithTimeout(r.Context(), 50*time.Millisecond)
+			err := change(ctx)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Error("session change bypassed refresh lock")
+			}
+		}
+		fmt.Fprint(w, `{"access_token":"updated","session_id":"foreign","expires_in":3600}`)
+	}))
+	defer srv.Close()
+	defer OverrideTokenURL(srv.URL)()
+	updated, err := RefreshIfNeeded(t.Context(), cfg, initial)
+	if err != nil || updated.SessionID != initial.SessionID {
+		t.Fatal("refresh changed session")
+	}
+	if err := SaveNewSessionToken(t.Context(), cfg, updated); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := LoadToken(cfg)
+	if err != nil || saved.SessionID == updated.SessionID {
+		t.Fatal("login reused session")
 	}
 }

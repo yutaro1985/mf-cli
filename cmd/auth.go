@@ -2,8 +2,8 @@ package cmd
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -106,14 +106,14 @@ var authLoginCmd = &cobra.Command{
 			code = res.Code
 		}
 
-		ctx := context.Background()
+		ctx := cmd.Context()
 		token, err := auth.ExchangeCode(ctx, cfg, code, verifier)
 		if err != nil {
 			exitError(err, 1)
 		}
 		token.Scopes = scopes
 
-		if err := auth.SaveToken(cfg, token); err != nil {
+		if err := auth.SaveNewSessionToken(ctx, cfg, token); err != nil {
 			exitError(err, 1)
 		}
 
@@ -136,9 +136,9 @@ var authStatusCmd = &cobra.Command{
 		}
 
 		status := map[string]any{
-			"expiry":  token.Expiry.Format("2006-01-02T15:04:05Z07:00"),
-			"scopes":  token.Scopes,
-			"valid":   !token.IsExpired(),
+			"expiry": token.Expiry.Format("2006-01-02T15:04:05Z07:00"),
+			"scopes": token.Scopes,
+			"valid":  !token.IsExpired(),
 		}
 		data, err := json.MarshalIndent(status, "", "  ")
 		if err != nil {
@@ -157,8 +157,7 @@ var authLogoutCmd = &cobra.Command{
 			exitError(err, 1)
 		}
 
-		tokenPath := auth.TokenPath(cfg)
-		if err := os.Remove(tokenPath); err != nil && !os.IsNotExist(err) {
+		if err := auth.RemoveToken(cmd.Context(), cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
 			exitError(fmt.Errorf("failed to delete token file: %w", err), 1)
 		}
 

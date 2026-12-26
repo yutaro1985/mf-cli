@@ -14,7 +14,6 @@ import (
 
 	"github.com/beatinaniwa/mf-cli/internal/auth"
 	"github.com/beatinaniwa/mf-cli/internal/config"
-	"github.com/beatinaniwa/mf-cli/internal/model"
 )
 
 const (
@@ -82,6 +81,10 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		return nil, fmt.Errorf("getting valid token: %w", err)
 	}
 
+	secrets := responseSecrets{
+		token.AccessToken, token.RefreshToken, c.cfg.ClientSecret,
+		"access_token", "refresh_token", "client_secret", "Authorization", "Bearer ", "Basic ",
+	}
 	delay := initialDelay
 	refreshed := false
 	for attempt := 0; ; attempt++ {
@@ -115,23 +118,25 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			}
 			return respBody, nil
 		}
-		if refreshed || status == http.StatusForbidden {
-			return nil, redactedError(ParseErrorResponse(status, respBody))
-		}
 		if status == http.StatusUnauthorized {
-			token, err = auth.RefreshIfNeeded(ctx, c.cfg, token.AccessToken)
+			if refreshed {
+				return nil, redactedError(ParseErrorResponse(status, respBody))
+			}
+			token, err = auth.RefreshIfNeeded(ctx, c.cfg, token)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 				return nil, redactedError(ParseErrorResponse(status, respBody))
 			}
+			secrets = append(secrets, token.AccessToken, token.RefreshToken)
 			refreshed = true
 			continue
 		}
 		rateLimited := status == http.StatusTooManyRequests
-		seconds, parseErr := strconv.Atoi(resp.Header.Get("Retry-After"))
-		if method == http.MethodGet && attempt < maxRetries && (rateLimited || status >= 500) {
+		retryAfter := resp.Header.Get("Retry-After")
+		seconds, parseErr := strconv.Atoi(retryAfter)
+		if !refreshed && method == http.MethodGet && attempt < maxRetries && (rateLimited || status >= 500) {
 			if rateLimited && parseErr == nil {
 				delay = time.Duration(seconds) * time.Second
 			}
@@ -146,43 +151,15 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			delay *= backoffFactor
 			continue
 		}
-		apiErr := ParseErrorResponse(status, respBody)
-		for _, secret := range []string{
-			token.AccessToken, token.RefreshToken, c.cfg.ClientSecret,
-			"access_token", "refresh_token", "client_secret", "Bearer ", "Basic ",
-		} {
-			if secret == "" {
-				continue
-			}
-			if strings.Contains(apiErr.RawResponse, secret) {
-				return nil, redactedError(apiErr)
-			}
-			for _, detail := range apiErr.Errors {
-				if strings.Contains(detail.Code, secret) || strings.Contains(detail.Message, secret) {
-					return nil, redactedError(apiErr)
-				}
-			}
-		}
+		apiErr := parseErrorResponse(status, respBody, secrets)
 		if rateLimited && method != http.MethodGet {
 			apiErr.Operation = "rate limited (429)"
-			if parseErr == nil {
+			if parseErr == nil && !secrets.contains(retryAfter, strconv.Itoa(seconds)) {
 				apiErr.Operation = fmt.Sprintf("rate limited (429), retry after %d seconds", seconds)
 			}
 		}
 		return nil, apiErr
 	}
-}
-
-func redactedError(apiErr *APIError) *APIError {
-	safe := &APIError{StatusCode: apiErr.StatusCode}
-	for _, detail := range apiErr.Errors {
-		switch detail.Code {
-		case "insufficient_scope", "invalid_scope":
-			safe.Errors = []model.ErrorDetail{{Code: detail.Code}}
-			return safe
-		}
-	}
-	return safe
 }
 
 func (c *Client) requestURL(path string, query url.Values) (*url.URL, error) {

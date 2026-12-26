@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 
 // Token represents an OAuth 2.0 token.
 type Token struct {
+	SessionID    string    `json:"session_id,omitempty"`
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token"`
 	TokenType    string    `json:"token_type"`
@@ -41,16 +43,51 @@ func TokenPath(cfg *config.Config) string {
 	return filepath.Join(cfg.ConfigDir, "token.json")
 }
 
-// SaveToken writes a token to disk atomically with restricted permissions.
+func lockToken(ctx context.Context, cfg *config.Config) (*flock.Flock, error) {
+	fl := flock.New(TokenPath(cfg) + ".lock")
+	locked, err := fl.TryLockContext(ctx, 20*time.Millisecond)
+	if err != nil {
+		return nil, fmt.Errorf("acquiring token lock: %w", err)
+	}
+	if !locked {
+		return nil, fmt.Errorf("token lock unavailable")
+	}
+	return fl, nil
+}
+
+// SaveToken starts a new session even when the provider repeats a token.
 func SaveToken(cfg *config.Config, token *Token) error {
+	return SaveNewSessionToken(context.Background(), cfg, token)
+}
+
+func SaveNewSessionToken(ctx context.Context, cfg *config.Config, token *Token) error {
 	if !token.validCredentials() {
 		return fmt.Errorf("invalid token credentials")
 	}
-	dir := cfg.ConfigDir
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(cfg.ConfigDir, 0700); err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
+	fl, err := lockToken(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer fl.Unlock()
+	session := *token
+	session.SessionID = rand.Text()
+	return saveTokenLocked(cfg, &session)
+}
 
+func RemoveToken(ctx context.Context, cfg *config.Config) error {
+	fl, err := lockToken(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer fl.Unlock()
+	return os.Remove(TokenPath(cfg))
+}
+
+func saveTokenLocked(cfg *config.Config, token *Token) error {
+	dir := cfg.ConfigDir
 	data, err := json.MarshalIndent(token, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling token: %w", err)
@@ -178,47 +215,39 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 	return &newToken, nil
 }
 
-// GetValidToken loads a token, refreshes it if expired, and returns a valid token.
-// It uses file locking to coordinate concurrent processes.
 func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, error) {
-	token, err := LoadToken(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	if token.valid() {
-		return token, nil
-	}
-
-	return RefreshIfNeeded(ctx, cfg, "")
+	return RefreshIfNeeded(ctx, cfg, nil)
 }
 
-// RefreshIfNeeded reuses a valid token unless the API rejected that access token.
-func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected string) (*Token, error) {
-	fl := flock.New(TokenPath(cfg) + ".lock")
-	locked, err := fl.TryLockContext(ctx, 20*time.Millisecond)
+// A rejected request may only be replayed within its original login.
+func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (*Token, error) {
+	fl, err := lockToken(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("acquiring token lock: %w", err)
-	}
-	if !locked {
-		return nil, fmt.Errorf("token lock unavailable")
+		return nil, err
 	}
 	defer fl.Unlock()
 	token, err := LoadToken(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if token.valid() && token.AccessToken != rejected {
+	if rejected != nil && (token.SessionID == "" || token.SessionID != rejected.SessionID) {
+		return nil, fmt.Errorf("login session changed")
+	}
+	if !token.valid() || (rejected != nil && token.AccessToken == rejected.AccessToken) {
+		updated, err := RefreshAccessToken(ctx, cfg, token)
+		if err != nil {
+			return nil, err
+		}
+		updated.SessionID = token.SessionID
+		token = updated
+	} else if token.SessionID != "" {
 		return token, nil
 	}
-	newToken, err := RefreshAccessToken(ctx, cfg, token)
-	if err != nil {
-		return nil, err
+	if token.SessionID == "" {
+		token.SessionID = rand.Text()
 	}
-
-	if err := SaveToken(cfg, newToken); err != nil {
-		return nil, fmt.Errorf("saving refreshed token: %w", err)
+	if err := saveTokenLocked(cfg, token); err != nil {
+		return nil, fmt.Errorf("saving token: %w", err)
 	}
-
-	return newToken, nil
+	return token, nil
 }

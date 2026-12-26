@@ -42,6 +42,26 @@ func (e *APIError) Error() string {
 // "error_uri":"..."}`). Anything else is preserved verbatim in
 // RawResponse.
 func ParseErrorResponse(statusCode int, body []byte) *APIError {
+	return parseErrorResponse(statusCode, body, nil)
+}
+
+type responseSecrets []string
+
+func (secrets responseSecrets) contains(values ...string) bool {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		for _, value := range values {
+			if strings.Contains(value, secret) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *APIError {
 	apiErr := &APIError{
 		StatusCode: statusCode,
 	}
@@ -49,36 +69,34 @@ func ParseErrorResponse(statusCode int, body []byte) *APIError {
 	var errResp model.ErrorResponse
 	if err := json.Unmarshal(body, &errResp); err == nil && len(errResp.Errors) > 0 {
 		apiErr.Errors = errResp.Errors
-		return apiErr
-	}
-
-	if detail, ok := parseOAuthErrorResponse(body); ok {
-		apiErr.Errors = []model.ErrorDetail{*detail}
-		// Preserve the original body so formatInvoiceAPIError can also
-		// detect the signal via raw substring matching.
-		apiErr.RawResponse = string(body)
+		for _, detail := range apiErr.Errors {
+			if secrets.contains(detail.Code, detail.Message) {
+				return redactedError(apiErr)
+			}
+		}
 		return apiErr
 	}
 
 	apiErr.RawResponse = string(body)
-	return apiErr
-}
-
-// parseOAuthErrorResponse decodes an OAuth 2.0 RFC 6749 error body. It
-// returns (nil, false) when the body is not parseable JSON or has
-// neither an `error` nor `error_description` field. error_uri, when
-// present, is appended to the message in parentheses.
-func parseOAuthErrorResponse(body []byte) (*model.ErrorDetail, bool) {
 	var oauth struct {
 		Error            string `json:"error"`
 		ErrorDescription string `json:"error_description"`
 		ErrorURI         string `json:"error_uri"`
 	}
-	if err := json.Unmarshal(body, &oauth); err != nil {
-		return nil, false
+	if err := json.Unmarshal(body, &oauth); err != nil || (oauth.Error == "" && oauth.ErrorDescription == "") {
+		if secrets.contains(apiErr.RawResponse) {
+			return redactedError(apiErr)
+		}
+		return apiErr
 	}
-	if oauth.Error == "" && oauth.ErrorDescription == "" {
-		return nil, false
+	apiErr.Errors = []model.ErrorDetail{{Code: oauth.Error}}
+	if secrets.contains(apiErr.RawResponse, oauth.Error, oauth.ErrorDescription, oauth.ErrorURI) {
+		return redactedError(apiErr)
+	}
+	// The CLI also checks raw responses for scope codes. Never infer one from prose.
+	if secrets != nil && oauth.Error != "insufficient_scope" && oauth.Error != "invalid_scope" &&
+		(strings.Contains(apiErr.RawResponse, "insufficient_scope") || strings.Contains(apiErr.RawResponse, "invalid_scope")) {
+		return redactedError(apiErr)
 	}
 	msg := oauth.ErrorDescription
 	if oauth.ErrorURI != "" {
@@ -88,5 +106,18 @@ func parseOAuthErrorResponse(body []byte) (*model.ErrorDetail, bool) {
 			msg = fmt.Sprintf("see %s", oauth.ErrorURI)
 		}
 	}
-	return &model.ErrorDetail{Code: oauth.Error, Message: msg}, true
+	apiErr.Errors[0].Message = msg
+	return apiErr
+}
+
+func redactedError(apiErr *APIError) *APIError {
+	safe := &APIError{StatusCode: apiErr.StatusCode}
+	for _, detail := range apiErr.Errors {
+		switch detail.Code {
+		case "insufficient_scope", "invalid_scope":
+			safe.Errors = []model.ErrorDetail{{Code: detail.Code}}
+			return safe
+		}
+	}
+	return safe
 }

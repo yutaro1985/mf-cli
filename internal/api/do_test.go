@@ -649,7 +649,16 @@ func TestDo_Concurrent401AndExpiry(t *testing.T) {
 				}
 			}
 			if tc.expired > 0 {
-				if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "expired", RefreshToken: "latest"}); err != nil {
+				current, err := auth.LoadToken(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				current.AccessToken, current.RefreshToken, current.Expiry = "expired", "latest", time.Time{}
+				data, err := json.Marshal(current)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(auth.TokenPath(cfg), data, 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -733,7 +742,8 @@ func TestDo_401LockAndCancellation(t *testing.T) {
 	}
 	check, done := context.WithTimeout(t.Context(), time.Second)
 	defer done()
-	if _, err := auth.RefreshIfNeeded(check, first, "different"); err != nil {
+	saved.AccessToken = "different"
+	if _, err := auth.RefreshIfNeeded(check, first, saved); err != nil {
 		t.Errorf("lock not released: %v", err)
 	}
 }
@@ -797,7 +807,7 @@ func TestDo_RedactsReplayError(t *testing.T) {
 	}
 }
 
-func checkPrivateError(t *testing.T, call func() error) error {
+func checkPrivateError(t *testing.T, call func() error, secrets ...string) error {
 	t.Helper()
 	log, err := os.CreateTemp(t.TempDir(), "stderr")
 	if err != nil {
@@ -815,11 +825,7 @@ func checkPrivateError(t *testing.T, call func() error) error {
 	if err == nil {
 		t.Fatal("expected failure")
 	}
-	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
-		if strings.Contains(cause.Error(), "private-") || strings.Contains(fmt.Sprintf("%#v", cause), "private-") {
-			t.Fatal("credential in error chain")
-		}
-	}
+
 	output, readErr := os.ReadFile(log.Name())
 	if readErr != nil {
 		t.Fatal(readErr)
@@ -828,8 +834,15 @@ func checkPrivateError(t *testing.T, call func() error) error {
 	if errors.As(err, &apiErr) && !strings.Contains(string(output), "[DEBUG]") {
 		t.Fatal("expected debug output")
 	}
-	if strings.Contains(string(output), "private-") {
-		t.Fatal("credential on stderr")
+	for _, secret := range append(secrets, "private-") {
+		for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+			if strings.Contains(cause.Error(), secret) || strings.Contains(fmt.Sprintf("%#v", cause), secret) {
+				t.Fatal("credential in error chain")
+			}
+		}
+		if strings.Contains(string(output), secret) {
+			t.Fatal("credential on stderr")
+		}
 	}
 	return err
 }
@@ -997,6 +1010,96 @@ func TestDo_RedactsOnlyResponseFields(t *testing.T) {
 			}
 			if tc.message != "" && !strings.Contains(err.Error(), "[invalid] bad request") {
 				t.Error("missing formatted detail")
+			}
+		})
+	}
+}
+
+func TestDo_401StopsAfterSessionChange(t *testing.T) {
+	for _, change := range []string{"login", "logout"} {
+		t.Run(change, func(t *testing.T) {
+			cfg := saveTestToken(t, "old")
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) != 1 {
+					t.Error("unexpected refresh or replay")
+					return
+				}
+				var err error
+				if change == "login" {
+					err = auth.SaveToken(cfg, &auth.Token{AccessToken: "replacement", Expiry: time.Now().Add(time.Hour)})
+				} else {
+					err = auth.RemoveToken(r.Context(), cfg)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			_, err := NewClient(cfg, false).Post(t.Context(), "/write", nil)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != 401 {
+				t.Error("expected session change to stop POST with 401")
+			}
+			saved, err := auth.LoadToken(cfg)
+			if change == "logout" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Error("logout reversed")
+				}
+			} else if err != nil || saved.AccessToken != "replacement" {
+				t.Error("login overwritten")
+			}
+		})
+	}
+}
+
+func TestDo_ResponseCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		replay     bool
+		status     int
+		body, want string
+	}{
+		{"retry header", false, 429, `{"errors":[{"code":"limit","message":"slow down"}]}`, "slow down"},
+		{"uri", false, 400, `{"error":"invalid","error_uri":"https://example.test"}`, "see https://example.test"},
+		{"forbidden", false, 403, `{"errors":[{"code":"account_is_disabled","message":"disabled"}]}`, "[account_is_disabled] disabled"},
+		{"replay", true, 400, `{"errors":[{"code":"invalid","message":"bad request"}]}`, "[invalid] bad request"},
+		{"old", true, 422, "rejected 987654", "API error 422"},
+		{"old refresh", true, 404, "test-refresh", "API error 404"},
+		{"new", true, 500, "private-new", "API error 500"},
+		{"rotated", true, 400, `{"error":"invalid_scope","error_description":"private-rotated"}`, "[invalid_scope]"},
+		{"secret", false, 403, "private-secret", "API error 403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "987654")
+			cfg.ClientSecret = "private-secret"
+			if tc.name == "uri" {
+				cfg = saveTestToken(t, "see")
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					fmt.Fprint(w, `{"access_token":"private-new","refresh_token":"private-rotated","expires_in":3600}`)
+					return
+				}
+				if tc.replay && r.Header.Get("Authorization") == "Bearer 987654" {
+					w.WriteHeader(401)
+					return
+				}
+				if tc.status == 429 {
+					w.Header().Set("Retry-After", "987654")
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error { _, err := NewClient(cfg, true).Post(t.Context(), "/", nil); return err }, "987654", "test-refresh")
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("missing %s", tc.want)
 			}
 		})
 	}
