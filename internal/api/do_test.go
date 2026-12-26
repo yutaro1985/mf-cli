@@ -363,6 +363,33 @@ func TestDo_POST_429_ReturnsErrorWithRetryAfter(t *testing.T) {
 	}
 }
 
+func TestDo_POST_429_Markup(t *testing.T) {
+	for _, tc := range []struct{ media, retry, want string }{
+		{"text/html", "30", "rate limited (429), retry after 30 seconds"},
+		{"application/xml", "987654", "rate limited (429)"},
+	} {
+		t.Run(tc.media, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.media)
+				w.Header().Set("Retry-After", tc.retry)
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(w, "<p>private 987654</p>")
+			}))
+			defer srv.Close()
+			cfg := saveTestToken(t, "987654")
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Post(t.Context(), "/", nil)
+				return err
+			}, "private", "987654")
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 429 || e.RawResponse != "" || len(e.Errors) != 0 || e.Operation != tc.want {
+				t.Errorf("expected status only with operation %q", tc.want)
+			}
+		})
+	}
+}
+
 func TestDo_POST_429_NoRetryAfterHeader(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1300,6 +1327,15 @@ func TestDo_401ReusesSameAccessToken(t *testing.T) {
 	}
 }
 
+func TestContainsSecret_ShortToken(t *testing.T) {
+	if containsSecret("100% used, see /help%20center", []string{"d,s", "e/h", "pce"}) {
+		t.Error("compaction caused a short token match")
+	}
+	if !containsSecret("see %41", []string{"A"}) {
+		t.Error("missed an encoded short token")
+	}
+}
+
 func TestContainsSecret_Bounds(t *testing.T) {
 	secrets := []string{"absent"}
 	for _, n := range []int{5, 6} {
@@ -1568,6 +1604,9 @@ func TestDo_RedactsSplitCredentials(t *testing.T) {
 		{"xml", "application/xml", "proxy failure", false},
 		{"missing type", "text/plain", "proxy <!-- comment --> <div>failure</div>", false},
 		{"tag", structured, "new&#43;<wbr>token/=", false},
+		{"split percent", structured, "new%2\nBtoken/=", false},
+		{"split entity", structured, "new&#4\n3;token/=", false},
+		{"split escape", structured, "new\\u00<wbr>2\u200bbtoken/=", false},
 		{"comment", structured, "o<!--hidden-->ld-token", false},
 		{"split", structured, "new+to\n k\u200ben/=", false},
 		{"span", structured, "ref<span>resh</span>&amp;value", false},

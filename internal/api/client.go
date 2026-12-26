@@ -151,7 +151,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			continue
 		}
 		if isMarkup(resp.Header.Get("Content-Type")) {
-			return nil, &APIError{StatusCode: status}
+			respBody = nil
 		}
 		secrets = secrets.withBase64()
 		apiErr := parseErrorResponse(status, respBody, secrets)

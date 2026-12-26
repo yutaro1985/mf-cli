@@ -112,12 +112,17 @@ func containsSecret(s string, secrets []string) bool {
 	if len(secrets) == 0 {
 		return false
 	}
+	type variant struct {
+		value     string
+		compacted bool
+	}
 	type candidate struct {
-		value string
+		variant
 		depth int
 	}
-	queue := []candidate{{s, 0}}
-	seen := map[string]bool{s: true}
+	start := variant{value: s}
+	queue := []candidate{{start, 0}}
+	seen := map[variant]bool{start: true}
 	for i := 0; i < len(queue); i++ {
 		cur := queue[i]
 		compact := strings.Map(func(r rune) rune {
@@ -127,12 +132,12 @@ func containsSecret(s string, secrets []string) bool {
 			return r
 		}, cur.value)
 		for _, secret := range secrets {
-			if secret != "" && (strings.Contains(cur.value, secret) || strings.Contains(compact, secret)) {
+			if secret != "" && (!cur.compacted || len(secret) >= 4) && strings.Contains(cur.value, secret) {
 				return true
 			}
 		}
 		// Stop only if a distinct expansion would exceed the search budget.
-		add := func(value string) bool {
+		enqueue := func(value variant) bool {
 			if seen[value] {
 				return true
 			}
@@ -144,6 +149,13 @@ func containsSecret(s string, secrets []string) bool {
 			return true
 		}
 		v := cur.value
+		// Keep short tokens out of matches formed by joining unrelated words.
+		if compact != strings.TrimSpace(v) && !enqueue(variant{compact, true}) {
+			return true
+		}
+		add := func(value string) bool {
+			return enqueue(variant{value, cur.compacted})
+		}
 		if strings.Contains(v, "<") && !add(markup.ReplaceAllString(v, "")) {
 			return true
 		}
