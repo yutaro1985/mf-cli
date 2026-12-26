@@ -125,8 +125,8 @@ func containsSecret(s string, secrets []string) bool {
 	seen := map[variant]bool{start: true}
 	for i := 0; i < len(queue); i++ {
 		cur := queue[i]
-		compact := strings.Map(func(r rune) rune {
-			if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		visible := strings.Map(func(r rune) rune {
+			if unicode.Is(unicode.Cf, r) || (unicode.IsControl(r) && !unicode.IsSpace(r)) {
 				return -1
 			}
 			return r
@@ -150,11 +150,14 @@ func containsSecret(s string, secrets []string) bool {
 		}
 		v := cur.value
 		// Keep short tokens out of matches formed by joining unrelated words.
-		if compact != strings.TrimSpace(v) && !enqueue(variant{compact, true}) {
+		if words := strings.Fields(visible); len(words) > 1 && !enqueue(variant{strings.Join(words, ""), true}) {
 			return true
 		}
 		add := func(value string) bool {
 			return enqueue(variant{value, cur.compacted})
+		}
+		if !add(visible) {
+			return true
 		}
 		if strings.Contains(v, "<") && !add(markup.ReplaceAllString(v, "")) {
 			return true

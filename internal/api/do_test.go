@@ -1328,6 +1328,16 @@ func TestDo_401ReusesSameAccessToken(t *testing.T) {
 }
 
 func TestContainsSecret_ShortToken(t *testing.T) {
+	for _, s := range []string{"Bearer x\u200byz", "Bearer x<wbr>yz", "Bearer x\x00yz", "Bearer x%7\u200b9z"} {
+		if !containsSecret(s, []string{"xyz"}) {
+			t.Errorf("missed short token in %q", s)
+		}
+	}
+	for _, s := range []string{"fix yz", "fix\tyz", "fix\nyz"} {
+		if containsSecret(s, []string{"xyz"}) {
+			t.Errorf("matched across a word boundary in %q", s)
+		}
+	}
 	if containsSecret("100% used, see /help%20center", []string{"d,s", "e/h", "pce"}) {
 		t.Error("compaction caused a short token match")
 	}
