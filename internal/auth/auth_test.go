@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,12 +13,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/beatinaniwa/mf-cli/internal/config"
+	"github.com/gofrs/flock"
 )
 
 // ---------------------------------------------------------------------------
@@ -942,5 +945,127 @@ func TestHasAnyScope(t *testing.T) {
 	}
 	if HasAnyScope(nil, "x") {
 		t.Error("HasAnyScope(nil, ...) should be false")
+	}
+}
+
+func TestSaveToken_AtomicReplacement(t *testing.T) {
+	cfg := &config.Config{ConfigDir: filepath.Join(t.TempDir(), "config")}
+	old := &Token{AccessToken: "old"}
+	if err := SaveToken(cfg, old); err != nil {
+		t.Fatal(err)
+	}
+	path := TokenPath(cfg)
+	if err := os.Link(path, path+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToken(cfg, &Token{AccessToken: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	for p, mode := range map[string]os.FileMode{cfg.ConfigDir: 0700, path: 0600, path + ".tmp": 0600} {
+		if info, err := os.Stat(p); err != nil || info.Mode().Perm() != mode {
+			t.Errorf("unexpected permissions or missing file: %s", p)
+		}
+	}
+	data, err := os.ReadFile(path + ".tmp")
+	if err != nil || !strings.Contains(string(data), `"old"`) {
+		t.Fatal("previous inode overwritten")
+	}
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToken(cfg, old); err == nil {
+		t.Fatal("expected rename failure")
+	}
+	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 3 {
+		t.Fatal("temporary file leaked or existing file removed")
+	}
+}
+
+func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test", ClientSecret: "private-secret"}
+	if err := SaveToken(cfg, &Token{AccessToken: "private-access", RefreshToken: "private-refresh", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(TokenPath(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{400, "private-access private-refresh private-secret private-body"},
+		{200, `{"expiry":"private-body"}`},
+		{200, `{"refresh_token":"private-body","expires_in":3600}`},
+		{200, `{"access_token":"private-body","expires_in":-1}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		restore := OverrideTokenURL(srv.URL)
+		_, err := RefreshIfNeeded(t.Context(), cfg, "private-access")
+		restore()
+		srv.Close()
+		if err == nil {
+			t.Errorf("accepted invalid response with status %d", tc.status)
+		}
+		for ; err != nil; err = errors.Unwrap(err) {
+			if strings.Contains(err.Error(), "private-") {
+				t.Error("error revealed a credential")
+			}
+		}
+		after, err := os.ReadFile(TokenPath(cfg))
+		if err != nil || string(before) != string(after) {
+			t.Fatal("saved token changed on failure")
+		}
+	}
+}
+
+func TestGetValidToken_ProcessLock(t *testing.T) {
+	if dir := os.Getenv("MF_TEST_LOCK_DIR"); dir != "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		_, err := GetValidToken(ctx, &config.Config{ConfigDir: dir})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("child bypassed token lock")
+		}
+		return
+	}
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	if err := SaveToken(cfg, &Token{AccessToken: "expired"}); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(TokenPath(cfg) + ".lock")
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGetValidToken_ProcessLock$")
+	cmd.Env = append(os.Environ(), "MF_TEST_LOCK_DIR="+cfg.ConfigDir, "GORACE=atexit_sleep_ms=0")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("child lock check failed: %v", err)
+	}
+}
+
+func TestSaveToken_FailureKeepsPreviousContents(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	if err := SaveToken(cfg, &Token{AccessToken: "original", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToken(cfg, &Token{Expiry: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}); err == nil {
+		t.Fatal("expected serialization failure")
+	}
+	saved, err := LoadToken(cfg)
+	if err != nil || saved.AccessToken != "original" {
+		t.Fatal("previous token lost")
+	}
+	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 1 {
+		t.Fatal("temporary file left behind")
 	}
 }

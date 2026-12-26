@@ -76,170 +76,93 @@ func NewInvoiceClient(cfg *config.Config, debug bool) (*Client, error) {
 
 // Do executes an HTTP request against the API with authentication, retry, and error handling.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, error) {
-	token, err := auth.GetValidToken(c.cfg)
+	token, err := auth.GetValidToken(ctx, c.cfg)
 	if err != nil {
 		return nil, fmt.Errorf("getting valid token: %w", err)
 	}
 
-	req, err := c.buildRequest(ctx, method, path, query, body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
-
-	if c.debug {
-		c.logRequest(req)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("executing request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
-	}
-
-	// Handle 401: attempt token refresh and replay once.
-	if resp.StatusCode == http.StatusUnauthorized {
-		newToken, refreshErr := c.refreshAndSave(ctx, token)
-		if refreshErr != nil {
-			return nil, ParseErrorResponse(resp.StatusCode, respBody)
-		}
-
-		req, err = c.buildRequest(ctx, method, path, query, body)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+newToken.AccessToken)
-
-		if c.debug {
-			c.logRequest(req)
-		}
-
-		resp2, err := c.httpClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("executing request after token refresh: %w", err)
-		}
-		defer resp2.Body.Close()
-
-		respBody, err = io.ReadAll(resp2.Body)
-		if err != nil {
-			return nil, fmt.Errorf("reading response body: %w", err)
-		}
-
-		if resp2.StatusCode >= 400 {
-			return nil, ParseErrorResponse(resp2.StatusCode, respBody)
-		}
-		if c.debug {
-			c.logResponse(resp2)
-		}
-		return respBody, nil
-	}
-
-	// Handle retryable errors for GET requests.
-	if method == http.MethodGet && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) {
-		return c.retryGet(ctx, method, path, query, body, token.AccessToken, resp, respBody)
-	}
-
-	// Handle 429 for non-GET requests: return error with Retry-After info.
-	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := resp.Header.Get("Retry-After")
-		msg := "rate limited (429)"
-		if retryAfter != "" {
-			msg = fmt.Sprintf("rate limited (429), retry after %s seconds", retryAfter)
-		}
-		apiErr := ParseErrorResponse(resp.StatusCode, respBody)
-		apiErr.Operation = msg
-		return nil, apiErr
-	}
-
-	if resp.StatusCode >= 400 {
-		return nil, ParseErrorResponse(resp.StatusCode, respBody)
-	}
-
-	if c.debug {
-		c.logResponse(resp)
-	}
-
-	return respBody, nil
-}
-
-// retryGet retries a GET request with exponential backoff on 429 or 5xx responses.
-func (c *Client) retryGet(ctx context.Context, method, path string, query url.Values, body any, accessToken string, lastResp *http.Response, lastBody []byte) ([]byte, error) {
 	delay := initialDelay
-
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		// For 429, check Retry-After header.
-		if lastResp.StatusCode == http.StatusTooManyRequests {
-			if ra := lastResp.Header.Get("Retry-After"); ra != "" {
-				if secs, err := strconv.Atoi(ra); err == nil {
-					delay = time.Duration(secs) * time.Second
-				}
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(delay):
-		}
-
+	refreshed := false
+	for attempt := 0; ; attempt++ {
 		req, err := c.buildRequest(ctx, method, path, query, body)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-
+		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
 		if c.debug {
-			fmt.Fprintf(debugWriter(), "[DEBUG] Retry %d/%d\n", attempt+1, maxRetries)
 			c.logRequest(req)
 		}
-
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("executing request (retry %d): %w", attempt+1, err)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("executing request failed")
 		}
-
 		respBody, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("reading response body (retry %d): %w", attempt+1, err)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("reading response body failed")
 		}
-
-		if resp.StatusCode < 400 {
+		status := resp.StatusCode
+		if status < 400 {
 			if c.debug {
 				c.logResponse(resp)
 			}
 			return respBody, nil
 		}
-
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			lastResp = resp
-			lastBody = respBody
+		if refreshed {
+			return nil, &APIError{StatusCode: status}
+		}
+		if status == http.StatusUnauthorized {
+			token, err = auth.RefreshIfNeeded(ctx, c.cfg, token.AccessToken)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, &APIError{StatusCode: status}
+			}
+			refreshed = true
+			continue
+		}
+		rateLimited := status == http.StatusTooManyRequests
+		seconds, parseErr := strconv.Atoi(resp.Header.Get("Retry-After"))
+		if method == http.MethodGet && attempt < maxRetries && (rateLimited || status >= 500) {
+			if rateLimited && parseErr == nil {
+				delay = time.Duration(seconds) * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+			if c.debug {
+				fmt.Fprintf(debugWriter(), "[DEBUG] Retry %d/%d\n", attempt+1, maxRetries)
+			}
 			delay *= backoffFactor
 			continue
 		}
-
-		// Non-retryable error.
-		return nil, ParseErrorResponse(resp.StatusCode, respBody)
+		apiErr := ParseErrorResponse(status, respBody)
+		message := apiErr.Error()
+		for _, secret := range []string{
+			token.AccessToken, token.RefreshToken, c.cfg.ClientSecret,
+			"access_token", "refresh_token", "client_secret", "Bearer ", "Basic ",
+		} {
+			if secret != "" && (strings.Contains(message, secret) || strings.Contains(apiErr.RawResponse, secret)) {
+				return nil, &APIError{StatusCode: status}
+			}
+		}
+		if rateLimited && method != http.MethodGet {
+			apiErr.Operation = "rate limited (429)"
+			if parseErr == nil {
+				apiErr.Operation = fmt.Sprintf("rate limited (429), retry after %d seconds", seconds)
+			}
+		}
+		return nil, apiErr
 	}
-
-	return nil, ParseErrorResponse(lastResp.StatusCode, lastBody)
-}
-
-// refreshAndSave refreshes the token and saves it to disk.
-func (c *Client) refreshAndSave(ctx context.Context, token *auth.Token) (*auth.Token, error) {
-	newToken, err := auth.RefreshAccessToken(ctx, c.cfg, token)
-	if err != nil {
-		return nil, fmt.Errorf("refreshing token: %w", err)
-	}
-	if err := auth.SaveToken(c.cfg, newToken); err != nil {
-		return nil, fmt.Errorf("saving refreshed token: %w", err)
-	}
-	return newToken, nil
 }
 
 func (c *Client) requestURL(path string, query url.Values) (*url.URL, error) {
@@ -301,7 +224,7 @@ func (c *Client) buildRequest(ctx context.Context, method, path string, query ur
 // logRequest logs request details to stderr, redacting the Authorization header.
 func (c *Client) logRequest(req *http.Request) {
 	w := debugWriter()
-	fmt.Fprintf(w, "[DEBUG] %s %s\n", req.Method, req.URL.String())
+	fmt.Fprintf(w, "[DEBUG] %s %s\n", req.Method, req.URL.Host)
 	for key, values := range req.Header {
 		for _, v := range values {
 			if strings.EqualFold(key, "Authorization") {
@@ -314,7 +237,7 @@ func (c *Client) logRequest(req *http.Request) {
 
 // logResponse logs response status to stderr.
 func (c *Client) logResponse(resp *http.Response) {
-	fmt.Fprintf(debugWriter(), "[DEBUG] Response: %s\n", resp.Status)
+	fmt.Fprintf(debugWriter(), "[DEBUG] Response: %d\n", resp.StatusCode)
 }
 
 // Get is a convenience method for GET requests.

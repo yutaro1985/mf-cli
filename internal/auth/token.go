@@ -53,13 +53,20 @@ func SaveToken(cfg *config.Config, token *Token) error {
 	}
 
 	path := TokenPath(cfg)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return fmt.Errorf("writing temp token file: %w", err)
+	tmp, err := os.CreateTemp(dir, "token.json.tmp-*")
+	if err != nil {
+		return fmt.Errorf("creating temporary token file: %w", err)
 	}
-
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return fmt.Errorf("writing temporary token file: %w", writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("closing temporary token file: %w", closeErr)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("renaming token file: %w", err)
 	}
 	return nil
@@ -74,7 +81,7 @@ func LoadToken(cfg *config.Config) (*Token, error) {
 
 	var token Token
 	if err := json.Unmarshal(data, &token); err != nil {
-		return nil, fmt.Errorf("parsing token file: %w", err)
+		return nil, fmt.Errorf("invalid token file")
 	}
 	return &token, nil
 }
@@ -83,6 +90,8 @@ func LoadToken(cfg *config.Config) (*Token, error) {
 func (t *Token) IsExpired() bool {
 	return t.Expiry.Before(time.Now().Add(expiryBuffer))
 }
+
+func (t *Token) valid() bool { return strings.TrimSpace(t.AccessToken) != "" && !t.IsExpired() }
 
 // RefreshAccessToken exchanges a refresh token for a new access token.
 func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (*Token, error) {
@@ -99,34 +108,44 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("creating refresh request: %w", err)
+		return nil, fmt.Errorf("creating refresh request failed")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if cfg.ClientSecret != "" {
 		req.SetBasicAuth(cfg.ClientID, cfg.ClientSecret)
 	}
 
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	httpClient := &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("refreshing token: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("token refresh request failed")
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("token refresh failed (status %d)", resp.StatusCode)
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("reading refresh response: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("reading refresh response failed")
 	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token refresh failed (status %d): %s", resp.StatusCode, body)
-	}
-
 	var newToken Token
 	if err := json.Unmarshal(body, &newToken); err != nil {
-		return nil, fmt.Errorf("parsing refresh response: %w", err)
+		return nil, fmt.Errorf("invalid refresh response")
 	}
 	newToken.SetExpiryFromExpiresIn()
+	if !newToken.valid() {
+		return nil, fmt.Errorf("missing or expired access token")
+	}
 	if newToken.RefreshToken == "" {
 		newToken.RefreshToken = token.RefreshToken
 	}
@@ -138,35 +157,37 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 
 // GetValidToken loads a token, refreshes it if expired, and returns a valid token.
 // It uses file locking to coordinate concurrent processes.
-func GetValidToken(cfg *config.Config) (*Token, error) {
+func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, error) {
 	token, err := LoadToken(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	if !token.IsExpired() {
+	if token.valid() {
 		return token, nil
 	}
 
-	lockPath := TokenPath(cfg) + ".lock"
-	fl := flock.New(lockPath)
-	if err := fl.Lock(); err != nil {
+	return RefreshIfNeeded(ctx, cfg, "")
+}
+
+// RefreshIfNeeded reuses a valid token unless the API rejected that access token.
+func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected string) (*Token, error) {
+	fl := flock.New(TokenPath(cfg) + ".lock")
+	locked, err := fl.TryLockContext(ctx, 20*time.Millisecond)
+	if err != nil {
 		return nil, fmt.Errorf("acquiring token lock: %w", err)
 	}
+	if !locked {
+		return nil, fmt.Errorf("token lock unavailable")
+	}
 	defer fl.Unlock()
-
-	// Reload in case another process already refreshed.
-	token, err = LoadToken(cfg)
+	token, err := LoadToken(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if !token.IsExpired() {
+	if token.valid() && token.AccessToken != rejected {
 		return token, nil
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	newToken, err := RefreshAccessToken(ctx, cfg, token)
 	if err != nil {
 		return nil, err

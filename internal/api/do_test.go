@@ -586,78 +586,212 @@ func TestDelete_CallsDo(t *testing.T) {
 }
 
 func TestDo_Concurrent401AndExpiry(t *testing.T) {
-	cfg := saveTestToken(t, "old")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	arrived := make(chan struct{}, 2)
-	release := make(chan struct{})
-	var refreshes atomic.Int32
+	for _, tc := range []struct {
+		name              string
+		rejected, expired int
+		refresh           string
+	}{
+		{"mixed", 2, 2, "latest"},
+		{"401", 2, 0, "test-refresh"},
+		{"expiry", 0, 2, "latest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "old")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			arrived := make(chan struct{}, 2)
+			release := make(chan struct{})
+			var refreshes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					refreshes.Add(1)
+					if r.FormValue("refresh_token") != tc.refresh {
+						t.Error("used stale refresh token")
+					}
+					fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+					return
+				}
+				switch r.Header.Get("Authorization") {
+				case "Bearer old":
+					arrived <- struct{}{}
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+				case "Bearer fresh":
+					fmt.Fprint(w, "ok")
+				default:
+					t.Error("unexpected authorization")
+				}
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			c := NewClient(cfg, false)
+			results := make(chan error, 4)
+			get := func() {
+				body, err := c.Get(ctx, "/resource", nil)
+				if err == nil && string(body) != "ok" {
+					err = errors.New("missing replay")
+				}
+				results <- err
+			}
+			for range tc.rejected {
+				go get()
+			}
+			for range tc.rejected {
+				select {
+				case <-arrived:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			if tc.expired > 0 {
+				if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "expired", RefreshToken: "latest"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range tc.expired {
+				go get()
+			}
+			close(release)
+			for range tc.rejected + tc.expired {
+				if err := <-results; err != nil {
+					t.Error(err)
+				}
+			}
+			if n := refreshes.Load(); n != 1 {
+				t.Errorf("refresh calls = %d, want 1", n)
+			}
+			saved, err := auth.LoadToken(cfg)
+			if err != nil || saved.AccessToken != "fresh" || saved.RefreshToken != "rotated" {
+				t.Error("rotation not persisted")
+			}
+			get()
+			if err := <-results; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestDo_401LockAndCancellation(t *testing.T) {
+	first := saveTestToken(t, "first")
+	other := saveTestToken(t, "other")
+	other.ClientID = "other-client"
+	entered := make(chan struct{}, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
-			refreshes.Add(1)
-			if r.FormValue("refresh_token") != "latest" {
-				t.Error("used stale refresh token")
+			if r.FormValue("client_id") == first.ClientID {
+				entered <- struct{}{}
+				<-r.Context().Done()
+				return
 			}
-			fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+			fmt.Fprint(w, `{"access_token":"updated","expires_in":3600}`)
 			return
 		}
-		switch r.Header.Get("Authorization") {
-		case "Bearer old":
-			arrived <- struct{}{}
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-			w.WriteHeader(http.StatusUnauthorized)
-		case "Bearer fresh":
-			fmt.Fprint(w, "ok")
-		default:
-			t.Error("unexpected authorization")
+		if r.Header.Get("Authorization") == "Bearer updated" {
+			return
 		}
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, "private-error")
 	}))
 	defer srv.Close()
 	defer auth.OverrideTokenURL(srv.URL + "/token")()
+	first.BaseURL = srv.URL
+	other.BaseURL = srv.URL
+	c := NewClient(first, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := c.Get(ctx, "/", nil); result <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	wait, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if _, err := c.Get(wait, "/", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("lock deadline not returned")
+	}
+	if len(entered) != 0 {
+		t.Error("second refresh started while locked")
+	}
+	if _, err := NewClient(other, false).Get(ctx, "/", nil); err != nil {
+		t.Errorf("independent refresh failed: %v", err)
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Error("HTTP cancellation not returned")
+	}
+	saved, err := auth.LoadToken(first)
+	if err != nil || saved.AccessToken != "first" {
+		t.Fatal("canceled refresh changed disk")
+	}
+	check, done := context.WithTimeout(t.Context(), time.Second)
+	defer done()
+	if _, err := auth.RefreshIfNeeded(check, first, "different"); err != nil {
+		t.Errorf("lock not released: %v", err)
+	}
+}
+
+func TestDo_401AfterRetryRedactsCredentials(t *testing.T) {
+	for _, status := range []int{200, 400} {
+		var refreshes, requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				refreshes.Add(1)
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"access_token":"private-new","refresh_token":"private-next","expires_in":3600}`)
+				return
+			}
+			if requests.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, r.Header.Get("Authorization"), " private-body")
+		}))
+		cfg := saveTestToken(t, "private-old")
+		cfg.BaseURL = srv.URL
+		restore := auth.OverrideTokenURL(srv.URL + "/token")
+		_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+		restore()
+		srv.Close()
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != 401 || strings.Contains(err.Error(), "private-") || apiErr.RawResponse != "" {
+			t.Error("expected sanitized 401")
+		}
+		if refreshes.Load() != 1 {
+			t.Error("expected one refresh after retry")
+		}
+	}
+}
+
+func TestDo_RedactsReplayError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			fmt.Fprint(w, `{"access_token":"private-new","refresh_token":"private-rotated","expires_in":3600}`)
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer private-old" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"errors":[{"code":"invalid","message":"Bearer private-new private-rotated private-secret private-old"}]}`)
+	}))
+	defer srv.Close()
+	defer auth.OverrideTokenURL(srv.URL + "/token")()
+	cfg := saveTestToken(t, "private-old")
 	cfg.BaseURL = srv.URL
-	c := NewClient(cfg, false)
-	results := make(chan error, 4)
-	get := func() {
-		body, err := c.Get(ctx, "/resource", nil)
-		if err == nil && string(body) != "ok" {
-			err = errors.New("missing replay")
-		}
-		results <- err
-	}
-	for range 2 {
-		go get()
-	}
-	for range 2 {
-		select {
-		case <-arrived:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-	}
-	if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "expired", RefreshToken: "latest"}); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		go get()
-	}
-	close(release)
-	for range 4 {
-		if err := <-results; err != nil {
-			t.Error(err)
-		}
-	}
-	if n := refreshes.Load(); n != 1 {
-		t.Errorf("refresh calls = %d, want 1", n)
-	}
-	saved, err := auth.LoadToken(cfg)
-	if err != nil || saved.AccessToken != "fresh" || saved.RefreshToken != "rotated" {
-		t.Error("rotation not persisted")
-	}
-	get()
-	if err := <-results; err != nil {
-		t.Error(err)
+	cfg.ClientSecret = "private-secret"
+	_, err := NewClient(cfg, false).Get(t.Context(), "/", nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 || strings.Contains(fmt.Sprintf("%#v", apiErr), "private-") {
+		t.Fatal("expected sanitized replay error")
 	}
 }
