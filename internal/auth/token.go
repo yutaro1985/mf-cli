@@ -215,39 +215,42 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 	return &newToken, nil
 }
 
-func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, error) {
+func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, []string, error) {
 	return RefreshIfNeeded(ctx, cfg, nil)
 }
 
+// RefreshIfNeeded returns credentials replaced during this call for response redaction.
 // A rejected request may only be replayed within its original login.
-func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (*Token, error) {
+func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (*Token, []string, error) {
 	fl, err := lockToken(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer fl.Unlock()
 	token, err := LoadToken(cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if rejected != nil && (token.SessionID == "" || token.SessionID != rejected.SessionID) {
-		return nil, fmt.Errorf("login session changed")
+		return nil, nil, fmt.Errorf("login session changed")
 	}
+	var previous []string
 	if !token.valid() || (rejected != nil && token.AccessToken == rejected.AccessToken) {
 		updated, err := RefreshAccessToken(ctx, cfg, token)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		previous = []string{token.AccessToken, token.RefreshToken}
 		updated.SessionID = token.SessionID
 		token = updated
 	} else if token.SessionID != "" {
-		return token, nil
+		return token, previous, nil
 	}
 	if token.SessionID == "" {
 		token.SessionID = rand.Text()
 	}
 	if err := saveTokenLocked(cfg, token); err != nil {
-		return nil, fmt.Errorf("saving token: %w", err)
+		return nil, nil, fmt.Errorf("saving token: %w", err)
 	}
-	return token, nil
+	return token, previous, nil
 }

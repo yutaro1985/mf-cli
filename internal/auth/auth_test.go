@@ -1016,7 +1016,7 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 			fmt.Fprint(w, tc.body)
 		}))
 		restore := OverrideTokenURL(srv.URL)
-		_, err := RefreshIfNeeded(t.Context(), cfg, rejected)
+		_, _, err := RefreshIfNeeded(t.Context(), cfg, rejected)
 		restore()
 		srv.Close()
 		if err == nil {
@@ -1038,7 +1038,7 @@ func TestGetValidToken_ProcessLock(t *testing.T) {
 	if dir := os.Getenv("MF_TEST_LOCK_DIR"); dir != "" {
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
-		_, err := GetValidToken(ctx, &config.Config{ConfigDir: dir})
+		_, _, err := GetValidToken(ctx, &config.Config{ConfigDir: dir})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("child bypassed token lock")
 		}
@@ -1126,7 +1126,7 @@ func TestSaveToken_BearerSyntax(t *testing.T) {
 			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"new,=value","expires_in":3600}`, tc.access)
 		}))
 		restore := OverrideTokenURL(srv.URL)
-		_, refreshErr := RefreshIfNeeded(t.Context(), cfg, rejected)
+		_, _, refreshErr := RefreshIfNeeded(t.Context(), cfg, rejected)
 		restore()
 		srv.Close()
 		if (refreshErr == nil) != tc.valid {
@@ -1157,7 +1157,7 @@ func TestRefreshIfNeeded_SessionLock(t *testing.T) {
 	if err := os.WriteFile(TokenPath(cfg), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	initial, err := GetValidToken(t.Context(), cfg)
+	initial, _, err := GetValidToken(t.Context(), cfg)
 	if err != nil || initial.SessionID == "" {
 		t.Fatal("legacy session not identified")
 	}
@@ -1177,7 +1177,7 @@ func TestRefreshIfNeeded_SessionLock(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer OverrideTokenURL(srv.URL)()
-	updated, err := RefreshIfNeeded(t.Context(), cfg, initial)
+	updated, _, err := RefreshIfNeeded(t.Context(), cfg, initial)
 	if err != nil || updated.SessionID != initial.SessionID {
 		t.Fatal("refresh changed session")
 	}

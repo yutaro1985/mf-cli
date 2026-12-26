@@ -3,6 +3,9 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/beatinaniwa/mf-cli/internal/model"
@@ -47,18 +50,54 @@ func ParseErrorResponse(statusCode int, body []byte) *APIError {
 
 type responseSecrets []string
 
+var percentEscape = regexp.MustCompile(`%[[:xdigit:]]{2}`)
+
 func (secrets responseSecrets) contains(values ...string) bool {
-	for _, secret := range secrets {
-		if secret == "" {
-			continue
+	if len(secrets) == 0 {
+		return false
+	}
+	for _, value := range values {
+		decoded, err := url.PathUnescape(value)
+		// A stray percent sign can prevent decoding other valid escapes.
+		if err != nil && percentEscape.MatchString(value) {
+			return true
 		}
-		for _, value := range values {
-			if strings.Contains(value, secret) {
+		query, _ := url.QueryUnescape(value)
+		for _, secret := range secrets {
+			if secret != "" && (strings.Contains(value, secret) || strings.Contains(decoded, secret) || strings.Contains(query, secret)) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func (secrets responseSecrets) unsafeRaw(raw string) bool {
+	if len(secrets) == 0 {
+		return false
+	}
+	if secrets.contains(raw) {
+		return true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.ContainsAny(trimmed[:1], `[{"`) {
+		return false
+	}
+	// Token scans nested keys and values without dropping duplicate JSON keys.
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.UseNumber()
+	for {
+		item, err := decoder.Token()
+		if err == io.EOF {
+			return !json.Valid([]byte(trimmed))
+		}
+		if err != nil {
+			return true
+		}
+		if text, ok := item.(string); ok && secrets.contains(text) {
+			return true
+		}
+	}
 }
 
 func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *APIError {
@@ -84,13 +123,13 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 		ErrorURI         string `json:"error_uri"`
 	}
 	if err := json.Unmarshal(body, &oauth); err != nil || (oauth.Error == "" && oauth.ErrorDescription == "") {
-		if secrets.contains(apiErr.RawResponse) {
+		if secrets.unsafeRaw(apiErr.RawResponse) {
 			return redactedError(apiErr)
 		}
 		return apiErr
 	}
 	apiErr.Errors = []model.ErrorDetail{{Code: oauth.Error}}
-	if secrets.contains(apiErr.RawResponse, oauth.Error, oauth.ErrorDescription, oauth.ErrorURI) {
+	if secrets.unsafeRaw(apiErr.RawResponse) {
 		return redactedError(apiErr)
 	}
 	// The CLI also checks raw responses for scope codes. Never infer one from prose.

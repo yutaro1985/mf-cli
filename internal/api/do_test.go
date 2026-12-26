@@ -743,7 +743,7 @@ func TestDo_401LockAndCancellation(t *testing.T) {
 	check, done := context.WithTimeout(t.Context(), time.Second)
 	defer done()
 	saved.AccessToken = "different"
-	if _, err := auth.RefreshIfNeeded(check, first, saved); err != nil {
+	if _, _, err := auth.RefreshIfNeeded(check, first, saved); err != nil {
 		t.Errorf("lock not released: %v", err)
 	}
 }
@@ -926,6 +926,7 @@ func TestDo_RedactsScopeErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := saveTestToken(t, "private-old")
+			cfg.ClientSecret = "private-secret"
 			if tc.expired {
 				if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "private-old", RefreshToken: "private-refresh"}); err != nil {
 					t.Fatal(err)
@@ -1063,6 +1064,8 @@ func TestDo_ResponseCredentials(t *testing.T) {
 		status     int
 		body, want string
 	}{
+		{"authorization wording", false, 403, `{"errors":[{"code":"denied","message":"Authorization failed for this account"}]}`, "[denied] Authorization failed for this account"},
+		{"basic wording", true, 400, `{"errors":[{"code":"plan","message":"Basic plan does not allow this operation"}]}`, "[plan] Basic plan does not allow this operation"},
 		{"retry header", false, 429, `{"errors":[{"code":"limit","message":"slow down"}]}`, "slow down"},
 		{"uri", false, 400, `{"error":"invalid","error_uri":"https://example.test"}`, "see https://example.test"},
 		{"forbidden", false, 403, `{"errors":[{"code":"account_is_disabled","message":"disabled"}]}`, "[account_is_disabled] disabled"},
@@ -1102,5 +1105,86 @@ func TestDo_ResponseCredentials(t *testing.T) {
 				t.Errorf("missing %s", tc.want)
 			}
 		})
+	}
+}
+
+func TestDo_RedactsExpiredCredentials(t *testing.T) {
+	for _, status := range []int{403, 429} {
+		for _, old := range []string{"789123", "456789"} {
+			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+			if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "789123", RefreshToken: "456789"}); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer fresh" {
+					t.Error("expected refreshed token")
+				}
+				if status == 429 {
+					w.Header().Set("Retry-After", old)
+				}
+				w.WriteHeader(status)
+				if status == 403 {
+					fmt.Fprintf(w, `{"errors":[{"code":"invalid","message":%q}]}`, old)
+				} else {
+					fmt.Fprint(w, `{"errors":[{"code":"limit","message":"slow down"}]}`)
+				}
+			}))
+			cfg.BaseURL = srv.URL
+			restore := auth.OverrideTokenURL(srv.URL + "/token")
+			err := checkPrivateError(t, func() error {
+				defer srv.Close()
+				defer restore()
+				_, err := NewClient(cfg, true).Post(t.Context(), "/", nil)
+				return err
+			}, "789123", "456789")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != status || apiErr.RawResponse != "" {
+				t.Fatal("expected sanitized error")
+			}
+		}
+	}
+}
+
+func TestDo_RedactsEncodedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		safe bool
+	}{
+		{`{"detail":"token-with-\u0026-secret"}`, false},
+		{`{"nested":[{"token-with-\u0026-secret":1}]}`, false},
+		{`{"detail":"token-with-%26-secret"}`, false},
+		{`{"error":"invalid","extra":"token-with-\u0026-secret"}`, false},
+		{`{"detail":"token-with-\u0026-secret"`, false},
+		{"rejected token-with-%26-secret", false},
+		{"100% rejected token-with-%26-secret", false},
+		{`{"detail":"ordinary message"}`, true},
+		{"not found", true},
+	} {
+		cfg := saveTestToken(t, "valid")
+		cfg.ClientSecret = "token-with-&-secret"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(400)
+			fmt.Fprint(w, tc.body)
+		}))
+		cfg.BaseURL = srv.URL
+		err := checkPrivateError(t, func() error {
+			defer srv.Close()
+			_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+			return err
+		}, cfg.ClientSecret, `token-with-\u0026-secret`, "token-with-%26-secret")
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
+			t.Fatal("expected 400")
+		}
+		if tc.safe && apiErr.RawResponse != tc.body {
+			t.Error("lost safe response")
+		}
+		if !tc.safe && (apiErr.RawResponse != "" || len(apiErr.Errors) > 0) {
+			t.Error("retained encoded credentials")
+		}
 	}
 }

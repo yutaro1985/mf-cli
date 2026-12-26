@@ -76,15 +76,13 @@ func NewInvoiceClient(cfg *config.Config, debug bool) (*Client, error) {
 
 // Do executes an HTTP request against the API with authentication, retry, and error handling.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, error) {
-	token, err := auth.GetValidToken(ctx, c.cfg)
+	token, previous, err := auth.GetValidToken(ctx, c.cfg)
 	if err != nil {
 		return nil, fmt.Errorf("getting valid token: %w", err)
 	}
 
-	secrets := responseSecrets{
-		token.AccessToken, token.RefreshToken, c.cfg.ClientSecret,
-		"access_token", "refresh_token", "client_secret", "Authorization", "Bearer ", "Basic ",
-	}
+	secrets := responseSecrets{token.AccessToken, token.RefreshToken, c.cfg.ClientSecret}
+	secrets = append(secrets, previous...)
 	delay := initialDelay
 	refreshed := false
 	for attempt := 0; ; attempt++ {
@@ -122,13 +120,14 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			if refreshed {
 				return nil, redactedError(ParseErrorResponse(status, respBody))
 			}
-			token, err = auth.RefreshIfNeeded(ctx, c.cfg, token)
+			token, previous, err = auth.RefreshIfNeeded(ctx, c.cfg, token)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 				return nil, redactedError(ParseErrorResponse(status, respBody))
 			}
+			secrets = append(secrets, previous...)
 			secrets = append(secrets, token.AccessToken, token.RefreshToken)
 			refreshed = true
 			continue
