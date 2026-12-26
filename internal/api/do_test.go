@@ -957,3 +957,47 @@ func TestDo_RedactsScopeErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestDo_RedactsOnlyResponseFields(t *testing.T) {
+	const ordinary = `{"errors":[{"code":"invalid","message":"bad request"}]}`
+	for _, tc := range []struct{ name, token, body, code, message string }{
+		{"prefix", "A", ordinary, "invalid", "bad request"},
+		{"status", "400", ordinary, "invalid", "bad request"},
+		{"raw", "private-token", "rejected private-token", "", ""},
+		{"code", "private-token", `{"errors":[{"code":"private-token","message":"bad request"}]}`, "", ""},
+		{"message", "private-token", `{"errors":[{"code":"invalid","message":"private-secret"}]}`, "", ""},
+		{"scope", "private-token", `{"errors":[{"code":"insufficient_scope","message":"private-token"}]}`, "insufficient_scope", ""},
+		{"oauth", "private-token", `{"error":"invalid_scope","error_description":"private-secret"}`, "invalid_scope", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			cfg := saveTestToken(t, tc.token)
+			cfg.ClientSecret = "private-secret"
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+				return err
+			})
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 || apiErr.RawResponse != "" {
+				t.Fatal("expected 400 without raw response")
+			}
+			if tc.code == "" {
+				if len(apiErr.Errors) != 0 {
+					t.Error("expected redacted details")
+				}
+				return
+			}
+			if len(apiErr.Errors) != 1 || apiErr.Errors[0].Code != tc.code || apiErr.Errors[0].Message != tc.message {
+				t.Errorf("expected code %s and message %q", tc.code, tc.message)
+			}
+			if tc.message != "" && !strings.Contains(err.Error(), "[invalid] bad request") {
+				t.Error("missing formatted detail")
+			}
+		})
+	}
+}

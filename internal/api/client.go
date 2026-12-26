@@ -147,13 +147,20 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			continue
 		}
 		apiErr := ParseErrorResponse(status, respBody)
-		message := apiErr.Error()
 		for _, secret := range []string{
 			token.AccessToken, token.RefreshToken, c.cfg.ClientSecret,
 			"access_token", "refresh_token", "client_secret", "Bearer ", "Basic ",
 		} {
-			if secret != "" && (strings.Contains(message, secret) || strings.Contains(apiErr.RawResponse, secret)) {
+			if secret == "" {
+				continue
+			}
+			if strings.Contains(apiErr.RawResponse, secret) {
 				return nil, redactedError(apiErr)
+			}
+			for _, detail := range apiErr.Errors {
+				if strings.Contains(detail.Code, secret) || strings.Contains(detail.Message, secret) {
+					return nil, redactedError(apiErr)
+				}
 			}
 		}
 		if rateLimited && method != http.MethodGet {
