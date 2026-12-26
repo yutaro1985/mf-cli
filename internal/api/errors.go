@@ -1,11 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/beatinaniwa/mf-cli/internal/model"
@@ -50,21 +50,90 @@ func ParseErrorResponse(statusCode int, body []byte) *APIError {
 
 type responseSecrets []string
 
-var percentEscape = regexp.MustCompile(`%[[:xdigit:]]{2}`)
+var (
+	percentEscape = regexp.MustCompile(`%[[:xdigit:]]{2}`)
+	jsonEscape    = regexp.MustCompile(`(?:\\(?:u[[:xdigit:]]{4}|["\\/bfnrt]))+`)
+)
+
+func permissivePercentDecode(in string) string {
+	return percentEscape.ReplaceAllStringFunc(in, func(match string) string {
+		n, _ := strconv.ParseUint(match[1:], 16, 8)
+		return string([]byte{byte(n)})
+	})
+}
+
+func decodeJSONEscapes(in string) string {
+	return jsonEscape.ReplaceAllStringFunc(in, func(match string) string {
+		var decoded string
+		if err := json.Unmarshal([]byte(`"`+match+`"`), &decoded); err != nil {
+			return match
+		}
+		return decoded
+	})
+}
 
 func (secrets responseSecrets) contains(values ...string) bool {
+	for _, value := range values {
+		if containsSecret(value, secrets) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsSecret(s string, secrets []string) bool {
+	const maxDepth, maxCandidates = 5, 256
 	if len(secrets) == 0 {
 		return false
 	}
-	for _, value := range values {
-		decoded, err := url.PathUnescape(value)
-		// A stray percent sign can prevent decoding other valid escapes.
-		if err != nil && percentEscape.MatchString(value) {
+	type candidate struct {
+		value string
+		depth int
+	}
+	queue := []candidate{{s, 0}}
+	seen := map[string]bool{s: true}
+	for i := 0; i < len(queue); i++ {
+		cur := queue[i]
+		for _, secret := range secrets {
+			if secret != "" && strings.Contains(cur.value, secret) {
+				return true
+			}
+		}
+		// Stop only if a distinct expansion would exceed the search budget.
+		add := func(value string) bool {
+			if seen[value] {
+				return true
+			}
+			if cur.depth >= maxDepth || len(queue) >= maxCandidates {
+				return false
+			}
+			seen[value] = true
+			queue = append(queue, candidate{value, cur.depth + 1})
 			return true
 		}
-		query, _ := url.QueryUnescape(value)
-		for _, secret := range secrets {
-			if secret != "" && (strings.Contains(value, secret) || strings.Contains(decoded, secret) || strings.Contains(query, secret)) {
+		v := cur.value
+		if strings.Contains(v, "%") && !add(permissivePercentDecode(v)) {
+			return true
+		}
+		if strings.Contains(v, "+") && !add(permissivePercentDecode(strings.ReplaceAll(v, "+", " "))) {
+			return true
+		}
+		if strings.Contains(v, `\`) && !add(decodeJSONEscapes(v)) {
+			return true
+		}
+		v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "\ufeff"))
+		if v == "" || !strings.ContainsAny(v[:1], `[{"`) || !json.Valid([]byte(v)) {
+			continue
+		}
+		// Token visits keys as well as values, including duplicate keys.
+		decoder := json.NewDecoder(strings.NewReader(v))
+		decoder.UseNumber()
+		for {
+			item, err := decoder.Token()
+			if err != nil {
+				break
+			}
+			if text, ok := item.(string); ok && !add(text) {
 				return true
 			}
 		}
@@ -72,35 +141,8 @@ func (secrets responseSecrets) contains(values ...string) bool {
 	return false
 }
 
-func (secrets responseSecrets) unsafeRaw(raw string) bool {
-	if len(secrets) == 0 {
-		return false
-	}
-	if secrets.contains(raw) {
-		return true
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !strings.ContainsAny(trimmed[:1], `[{"`) {
-		return false
-	}
-	// Token scans nested keys and values without dropping duplicate JSON keys.
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	decoder.UseNumber()
-	for {
-		item, err := decoder.Token()
-		if err == io.EOF {
-			return !json.Valid([]byte(trimmed))
-		}
-		if err != nil {
-			return true
-		}
-		if text, ok := item.(string); ok && secrets.contains(text) {
-			return true
-		}
-	}
-}
-
 func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *APIError {
+	body = bytes.TrimPrefix(body, []byte("\ufeff"))
 	apiErr := &APIError{
 		StatusCode: statusCode,
 	}
@@ -123,13 +165,13 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 		ErrorURI         string `json:"error_uri"`
 	}
 	if err := json.Unmarshal(body, &oauth); err != nil || (oauth.Error == "" && oauth.ErrorDescription == "") {
-		if secrets.unsafeRaw(apiErr.RawResponse) {
+		if secrets.contains(apiErr.RawResponse) {
 			return redactedError(apiErr)
 		}
 		return apiErr
 	}
 	apiErr.Errors = []model.ErrorDetail{{Code: oauth.Error}}
-	if secrets.unsafeRaw(apiErr.RawResponse) {
+	if secrets.contains(apiErr.RawResponse, oauth.Error, oauth.ErrorDescription, oauth.ErrorURI) {
 		return redactedError(apiErr)
 	}
 	// The CLI also checks raw responses for scope codes. Never infer one from prose.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/beatinaniwa/mf-cli/internal/auth"
 	"github.com/beatinaniwa/mf-cli/internal/config"
+	"github.com/beatinaniwa/mf-cli/internal/output"
 )
 
 // saveTestToken persists a non-expired token into a temp dir and returns the config.
@@ -1185,6 +1187,137 @@ func TestDo_RedactsEncodedResponses(t *testing.T) {
 		}
 		if !tc.safe && (apiErr.RawResponse != "" || len(apiErr.Errors) > 0) {
 			t.Error("retained encoded credentials")
+		}
+	}
+}
+
+func TestDo_DecodedResponseSecrets(t *testing.T) {
+	const old = "rotated-&-secret"
+	const nested = `{"detail":"rotated-\u0026-secret"}`
+	message, err := json.Marshal(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, body, want string }{
+		{"query", "reason=" + url.QueryEscape(nested), ""},
+		{"embedded", fmt.Sprintf(`{"errors":[{"code":"invalid","message":%s}]}`, message), ""},
+		{"bom", "\ufeff" + nested, ""},
+		{"mixed", "100% used, see /help%20center", "100% used, see /help%20center"},
+		{"oauth", `{"error":"quota","error_description":"100% used","error_uri":"/help%20center"}`, "[quota] 100% used (see /help%20center)"},
+		{"plain", "[quota] limit reached", "[quota] limit reached"},
+		{"bom safe", "\ufeff" + `{"errors":[{"code":"quota","message":"limit reached"}]}`, "[quota] limit reached"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+			if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "old-access", RefreshToken: old}); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"new-refresh","expires_in":3600}`)
+					return
+				}
+				w.WriteHeader(403)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Post(t.Context(), "/", nil)
+				var e *APIError
+				if errors.As(err, &e) {
+					output.PrintError(os.Stderr, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+				}
+				return err
+			}, "rotated-")
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 403 {
+				t.Fatal("expected 403")
+			}
+			if tc.want == "" {
+				if len(e.Errors) != 0 || e.RawResponse != "" || err.Error() != "API error 403" {
+					t.Error("retained encoded credential")
+				}
+			} else if err.Error() != "API error 403: "+tc.want {
+				t.Error("lost safe error detail")
+			}
+		})
+	}
+}
+
+func TestDo_401ReusesSameAccessToken(t *testing.T) {
+	for _, rotate := range []bool{false, true} {
+		cfg := saveTestToken(t, "same")
+		var posts, refreshes atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				refreshes.Add(1)
+				if rotate {
+					fmt.Fprint(w, `{"access_token":"same","refresh_token":"rotated","expires_in":7200}`)
+				} else {
+					fmt.Fprint(w, `{"access_token":"same","expires_in":7200}`)
+				}
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer same" {
+				t.Error("unexpected token")
+			}
+			if posts.Add(1) == 1 {
+				saved, err := auth.LoadToken(cfg)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				saved.Expiry = time.Now()
+				data, err := json.Marshal(saved)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := os.WriteFile(auth.TokenPath(cfg), data, 0600); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, _, err := auth.GetValidToken(r.Context(), cfg); err != nil {
+					t.Error(err)
+					return
+				}
+				w.WriteHeader(401)
+				return
+			}
+			fmt.Fprint(w, "ok")
+		}))
+		cfg.BaseURL = srv.URL
+		restore := auth.OverrideTokenURL(srv.URL + "/token")
+		body, err := NewClient(cfg, false).Post(t.Context(), "/", nil)
+		restore()
+		srv.Close()
+		if err != nil || string(body) != "ok" || posts.Load() != 2 || refreshes.Load() != 1 {
+			t.Errorf("rotate=%t posts=%d refreshes=%d, want 2 posts and 1 refresh", rotate, posts.Load(), refreshes.Load())
+		}
+	}
+}
+
+func TestContainsSecret_Bounds(t *testing.T) {
+	secrets := []string{"absent"}
+	for _, n := range []int{5, 6} {
+		value := "%" + strings.Repeat("25", n-1) + "41 "
+		if containsSecret(value, secrets) != (n > 5) {
+			t.Errorf("unexpected result at depth %d", n)
+		}
+	}
+	values := make([]string, 256)
+	for i := range values {
+		values[i] = fmt.Sprint(i)
+	}
+	for _, n := range []int{255, 256} {
+		body, err := json.Marshal(values[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if containsSecret(string(body), secrets) != (n > 255) {
+			t.Errorf("unexpected result for %d strings", n)
 		}
 	}
 }

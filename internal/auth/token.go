@@ -235,7 +235,9 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		return nil, nil, fmt.Errorf("login session changed")
 	}
 	var previous []string
-	if !token.valid() || (rejected != nil && token.AccessToken == rejected.AccessToken) {
+	unchanged := rejected != nil && token.AccessToken == rejected.AccessToken &&
+		token.RefreshToken == rejected.RefreshToken && !token.Expiry.After(rejected.Expiry)
+	if !token.valid() || unchanged {
 		updated, err := RefreshAccessToken(ctx, cfg, token)
 		if err != nil {
 			return nil, nil, err
