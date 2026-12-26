@@ -21,6 +21,7 @@ import (
 // Token represents an OAuth 2.0 token.
 type Token struct {
 	SessionID    string    `json:"session_id,omitempty"`
+	Generation   uint64    `json:"generation,omitempty"`
 	AccessToken  string    `json:"access_token"`
 	RefreshToken string    `json:"refresh_token"`
 	TokenType    string    `json:"token_type"`
@@ -74,6 +75,7 @@ func SaveNewSessionToken(ctx context.Context, cfg *config.Config, token *Token) 
 	defer fl.Unlock()
 	session := *token
 	session.SessionID = rand.Text()
+	session.Generation = 1
 	return saveTokenLocked(cfg, &session)
 }
 
@@ -235,8 +237,9 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		return nil, nil, fmt.Errorf("login session changed")
 	}
 	var previous []string
-	unchanged := rejected != nil && token.AccessToken == rejected.AccessToken &&
-		token.RefreshToken == rejected.RefreshToken && !token.Expiry.After(rejected.Expiry)
+	unchanged := rejected != nil && token.Generation <= rejected.Generation &&
+		token.AccessToken == rejected.AccessToken && token.RefreshToken == rejected.RefreshToken &&
+		token.Expiry.Equal(rejected.Expiry)
 	if !token.valid() || unchanged {
 		updated, err := RefreshAccessToken(ctx, cfg, token)
 		if err != nil {
@@ -244,12 +247,16 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		}
 		previous = []string{token.AccessToken, token.RefreshToken}
 		updated.SessionID = token.SessionID
+		updated.Generation = token.Generation + 1
 		token = updated
-	} else if token.SessionID != "" {
+	} else if token.SessionID != "" && token.Generation != 0 {
 		return token, previous, nil
 	}
 	if token.SessionID == "" {
 		token.SessionID = rand.Text()
+	}
+	if token.Generation == 0 {
+		token.Generation = 1
 	}
 	if err := saveTokenLocked(cfg, token); err != nil {
 		return nil, nil, fmt.Errorf("saving token: %w", err)

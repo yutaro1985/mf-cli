@@ -1321,3 +1321,137 @@ func TestContainsSecret_Bounds(t *testing.T) {
 		}
 	}
 }
+
+func TestDo_401ReusesRefreshedGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		mixed, identical bool
+	}{
+		{"shorter concurrent 401", false, false},
+		{"shorter after expiry", true, false},
+		{"identical concurrent 401", false, true},
+		{"identical after expiry", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "same")
+			initial, err := auth.LoadToken(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var posts, refreshes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					refreshes.Add(1)
+					if tc.identical {
+						fmt.Fprintf(w, `{"access_token":"same","expiry":%q}`, initial.Expiry.Format(time.RFC3339Nano))
+					} else {
+						fmt.Fprint(w, `{"access_token":"same","expires_in":600}`)
+					}
+					return
+				}
+				switch posts.Add(1) {
+				case 1:
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+				case 2:
+					if !tc.mixed {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					fmt.Fprint(w, "ok")
+				default:
+					fmt.Fprint(w, "ok")
+				}
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			client := NewClient(cfg, false)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			post := func() error {
+				body, err := client.Post(ctx, "/write", nil)
+				if err == nil && string(body) != "ok" {
+					return errors.New("missing successful replay")
+				}
+				return err
+			}
+			result := make(chan error, 1)
+			go func() { result <- post() }()
+			select {
+			case <-entered:
+			case err := <-result:
+				t.Fatalf("first request ended early: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			wantPosts := int32(4)
+			if tc.mixed {
+				wantPosts = 3
+				expired := *initial
+				expired.Expiry = time.Now()
+				data, err := json.Marshal(expired)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(auth.TokenPath(cfg), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := post(); err != nil {
+				t.Error(err)
+			}
+			close(release)
+			if err := <-result; err != nil {
+				t.Error(err)
+			}
+			if posts.Load() != wantPosts || refreshes.Load() != 1 {
+				t.Errorf("posts=%d refreshes=%d, want %d and 1", posts.Load(), refreshes.Load(), wantPosts)
+			}
+			saved, err := auth.LoadToken(cfg)
+			if err != nil || saved.SessionID != initial.SessionID || saved.AccessToken != initial.AccessToken || saved.RefreshToken != initial.RefreshToken || saved.IsExpired() {
+				t.Fatal("unexpected saved credentials")
+			}
+			if initial.Generation != 1 || saved.Generation != 2 {
+				t.Errorf("generation %d -> %d, want 1 -> 2", initial.Generation, saved.Generation)
+			}
+			if tc.identical && !saved.Expiry.Equal(initial.Expiry) || !tc.identical && !saved.Expiry.Before(initial.Expiry) {
+				t.Error("unexpected saved expiry")
+			}
+		})
+	}
+}
+
+func TestDo_401ReusesShorterLegacyExpiry(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+	legacy := auth.Token{SessionID: "session", AccessToken: "same", RefreshToken: "same-refresh", Expiry: time.Now().Add(time.Hour)}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auth.TokenPath(cfg), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved, _, err := auth.GetValidToken(t.Context(), cfg)
+	if err != nil || saved.Generation != 1 {
+		t.Fatal("expected legacy session to start at generation 1")
+	}
+	rejected := *saved
+	rejected.Expiry = saved.Expiry.Add(time.Hour)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected refresh for shorter valid expiry")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	defer auth.OverrideTokenURL(srv.URL)()
+	reused, _, err := auth.RefreshIfNeeded(t.Context(), cfg, &rejected)
+	if err != nil || reused.Generation != 1 || !reused.Expiry.Equal(saved.Expiry) {
+		t.Fatal("shorter valid expiry not reused")
+	}
+}
