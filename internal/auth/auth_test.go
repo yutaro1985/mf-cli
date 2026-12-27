@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/beatinaniwa/mf-cli/internal/config"
@@ -615,6 +616,38 @@ func TestRefreshAccessToken_EmptyClientID(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "MF_CLIENT_ID") {
 		t.Errorf("error should mention MF_CLIENT_ID, got: %v", err)
+	}
+}
+
+type refreshDeadlineTransport struct{ body bool }
+
+func (tr refreshDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	err := fmt.Errorf("private-transport: %w", context.DeadlineExceeded)
+	if !tr.body {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(err))}, nil
+}
+
+func TestRefreshAccessToken_HTTPDeadline(t *testing.T) {
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	defer OverrideTokenURL("http://127.0.0.1:1/token?secret=private-query")()
+	cfg := &config.Config{ClientID: "test", ClientSecret: "private-secret"}
+	for _, phase := range []string{"headers", "body"} {
+		t.Run(phase, func(t *testing.T) {
+			http.DefaultTransport = refreshDeadlineTransport{body: phase == "body"}
+			_, err := RefreshAccessToken(t.Context(), cfg, &Token{RefreshToken: "private-refresh"})
+			if t.Context().Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("HTTP deadline lost with live parent: %v", err)
+			}
+			for ; err != nil; err = errors.Unwrap(err) {
+				if strings.Contains(err.Error(), "private-") {
+					t.Fatal("refresh deadline exposed a transport error")
+				}
+			}
+		})
 	}
 }
 

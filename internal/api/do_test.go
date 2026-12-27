@@ -1035,6 +1035,32 @@ func checkPrivateError(t *testing.T, call func() error, secrets ...string) error
 	return err
 }
 
+func TestDo_HTTPDeadline(t *testing.T) {
+	for _, phase := range []string{"headers", "body"} {
+		t.Run(phase, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if phase == "body" {
+					fmt.Fprint(w, "private-body")
+					w.(http.Flusher).Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+			cfg := saveTestToken(t, "private-access")
+			cfg.BaseURL = srv.URL
+			client := NewClient(cfg, true)
+			client.httpClient.Timeout = 150 * time.Millisecond
+			err := checkPrivateError(t, func() error {
+				_, err := client.Get(t.Context(), "/?secret=private-query", nil)
+				return err
+			})
+			if t.Context().Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("HTTP deadline lost with live parent: %v", err)
+			}
+		})
+	}
+}
+
 func TestDo_RedactsRequestFailures(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	srv.Close()
