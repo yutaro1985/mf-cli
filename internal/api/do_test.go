@@ -2036,6 +2036,7 @@ func TestDo_ReadOnlyLegacyToken(t *testing.T) {
 
 func TestDo_Base64ErrorFields(t *testing.T) {
 	quoted := base64.StdEncoding.EncodeToString([]byte(`"Bearer new+token/="`))
+	const path = "https://example.com/v1/"
 	for _, tc := range []struct {
 		name, token, message string
 		redact               bool
@@ -2046,6 +2047,14 @@ func TestDo_Base64ErrorFields(t *testing.T) {
 		{"safe URL", "new+token/=", "https://example.com/x/guide", false},
 		{"words", "xyz", "fix\r\nyz", false},
 		{"space", "A", "Ok E=", false},
+		{"escaped path slash", "new+token/=", path + "eD%2FDqTpuZXcrdG9rZW4vPQ==", true},
+		{"literal path slash", "new+token/=", path + "eD/DqTpuZXcrdG9rZW4vPQ==", true},
+		{"context before fold", "A", "reason\r\nOk\r\nE=", true},
+		{"ordinary lines", "_", "not\r\nfound", false},
+		{"ordinary link", "_", path + "help", false},
+		{"ordinary sentence", "_", "request failed. see help", false},
+		{"repeated attempts", "new+token/=", strings.Repeat("YWFh.", 1025), true},
+		{"large candidate", "new+token/=", strings.Repeat("a", 300000), true},
 	} {
 		for _, format := range []string{"structured", "raw"} {
 			t.Run(tc.name+"/"+format, func(t *testing.T) {
