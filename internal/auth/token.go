@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -232,9 +233,29 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 		}
 		return nil, fmt.Errorf("reading refresh response failed")
 	}
-	var newToken Token
-	if err := json.Unmarshal(body, &newToken); err != nil {
+	var response struct {
+		Token
+		ExpiresIn json.RawMessage `json:"expires_in"`
+		Expiry    json.RawMessage `json:"expiry"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("invalid refresh response")
+	}
+	newToken := response.Token
+	if response.ExpiresIn != nil {
+		if err := json.Unmarshal(response.ExpiresIn, &newToken.ExpiresIn); err != nil ||
+			newToken.ExpiresIn <= 0 || int64(newToken.ExpiresIn) > math.MaxInt64/int64(time.Second) {
+			return nil, fmt.Errorf("invalid refresh lifetime")
+		}
+	}
+	if response.Expiry != nil {
+		if err := json.Unmarshal(response.Expiry, &newToken.Expiry); err != nil || newToken.Expiry.IsZero() {
+			return nil, fmt.Errorf("invalid refresh expiry")
+		}
+	}
+	if response.ExpiresIn == nil && response.Expiry == nil {
+		// Money Forward documents a one-hour access token lifetime.
+		newToken.ExpiresIn = 3600
 	}
 	newToken.SetExpiryFromExpiresIn()
 	if newToken.RefreshToken == "" {
