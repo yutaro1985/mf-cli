@@ -126,6 +126,10 @@ func containsSecret(s string, secrets []string) bool {
 	for i := 0; i < len(queue); i++ {
 		cur := queue[i]
 		visible := strings.Map(func(r rune) rune {
+			switch r {
+			case '\u115f', '\u1160', '\u2800', '\u3164', '\uffa0': // Hangul fillers and braille blank
+				return -1
+			}
 			if unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me) || (unicode.IsControl(r) && !unicode.IsSpace(r)) {
 				return -1
 			}
@@ -156,14 +160,14 @@ func containsSecret(s string, secrets []string) bool {
 		add := func(value string) bool {
 			return enqueue(variant{value, cur.compacted})
 		}
-		// Tokens are ASCII, but client secrets may need the Unicode candidate.
+		// Removing visible non-ASCII text can join unrelated short words.
 		ascii := strings.Map(func(r rune) rune {
 			if (r >= ' ' && r <= '~') || r == '\t' || r == '\n' || r == '\r' {
 				return r
 			}
 			return -1
 		}, visible)
-		if !add(visible) || !add(ascii) {
+		if !add(visible) || (ascii != visible && !enqueue(variant{ascii, true})) {
 			return true
 		}
 		if strings.Contains(v, "<") && !add(markup.ReplaceAllString(v, "")) {

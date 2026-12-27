@@ -1328,9 +1328,13 @@ func TestDo_401ReusesSameAccessToken(t *testing.T) {
 }
 
 func TestContainsSecret_ShortToken(t *testing.T) {
+	if containsSecret("仕訳Aの金額Bが不正です", []string{"AB"}) {
+		t.Error("matched across Japanese text")
+	}
 	for _, s := range []string{
 		"Bearer x\u200byz", "Bearer x<wbr>yz", "Bearer x\x00yz", "Bearer x%7\u200b9z",
 		"Bearer x\u034fyz", "Bearer x\ufe0fyz", "Bearer x\U000e0100yz", "Bearer x\u3164yz",
+		"Bearer x\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u2800\uffa0yz",
 	} {
 		if !containsSecret(s, []string{"xyz"}) {
 			t.Errorf("missed short token in %q", s)
