@@ -90,3 +90,23 @@ func TestNewClient_AccountingUnchanged(t *testing.T) {
 		t.Errorf("baseURL = %q, want unchanged", c.baseURL)
 	}
 }
+
+func TestNewInvoiceClient_RedactsInvalidURL(t *testing.T) {
+	for _, tc := range []struct{ raw, reason string }{
+		{"https://private-user:private-pass@invoice.example", "userinfo"},
+		{"https://invoice.example/?access_token=private-query", "query"},
+		{"https://invoice.example/%zz?access_token=private-query", "invalid"},
+		{"ftp://invoice.example/private-path", "scheme"},
+		{"https:///private-path", "host"},
+		{"https://invoice.example/#private-fragment", "fragment"},
+		{"https://invoice.example/private-path", "origin"},
+	} {
+		err := checkPrivateError(t, func() error {
+			_, err := NewInvoiceClient(&config.Config{InvoiceBaseURL: tc.raw}, true)
+			return err
+		})
+		if !strings.Contains(err.Error(), tc.reason) || strings.Contains(err.Error(), tc.raw) {
+			t.Errorf("expected safe reason %s", tc.reason)
+		}
+	}
+}

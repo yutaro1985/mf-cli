@@ -251,6 +251,8 @@ mf-cli はAIエージェント（Claude Code、Codex等）からの利用に適�
 - `--dry-run` で安全にリクエスト内容を事前確認
 - `--json -` で標準入力からJSONを渡せる
 - エラーは構造化JSONとしてstderrに出力（cobra/pflagの未定義フラグや型不正のみ平文で stderr に出力されます）
+  - 会計・請求書APIのエラーでは、認証情報の漏えいを防ぐため、サーバーの自由文、未知のコード、`raw_response` を出力しません。
+  - 従来 `errors[].message` や生本文を参照していた処理は、`http_status` と、認証情報に重ならない既知の `errors[].code` を使ってください。
 - 請求書APIを使うには `mf auth login --scopes all` で再認可が必要です（`MF_SCOPES` を設定中の場合は `unset MF_SCOPES` してから実行してください）
 
 ## 開発

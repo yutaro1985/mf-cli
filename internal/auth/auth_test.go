@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -12,12 +14,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/beatinaniwa/mf-cli/internal/config"
+	"github.com/gofrs/flock"
 )
 
 // ---------------------------------------------------------------------------
@@ -614,6 +620,38 @@ func TestRefreshAccessToken_EmptyClientID(t *testing.T) {
 	}
 }
 
+type refreshDeadlineTransport struct{ body bool }
+
+func (tr refreshDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.Body.Close()
+	err := fmt.Errorf("private-transport: %w", context.DeadlineExceeded)
+	if !tr.body {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(err))}, nil
+}
+
+func TestRefreshAccessToken_HTTPDeadline(t *testing.T) {
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	defer OverrideTokenURL("http://127.0.0.1:1/token?secret=private-query")()
+	cfg := &config.Config{ClientID: "test", ClientSecret: "private-secret"}
+	for _, phase := range []string{"headers", "body"} {
+		t.Run(phase, func(t *testing.T) {
+			http.DefaultTransport = refreshDeadlineTransport{body: phase == "body"}
+			_, err := RefreshAccessToken(t.Context(), cfg, &Token{RefreshToken: "private-refresh"})
+			if t.Context().Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("HTTP deadline lost with live parent: %v", err)
+			}
+			for ; err != nil; err = errors.Unwrap(err) {
+				if strings.Contains(err.Error(), "private-") {
+					t.Fatal("refresh deadline exposed a transport error")
+				}
+			}
+		})
+	}
+}
+
 func TestRefreshAccessToken_ServerError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -634,6 +672,41 @@ func TestRefreshAccessToken_ServerError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "status 401") {
 		t.Errorf("error should contain status 401, got: %v", err)
+	}
+}
+
+func TestRefreshAccessToken_OAuthErrors(t *testing.T) {
+	const failure = "token refresh failed (status 400)"
+	for _, tc := range []struct{ code, access, refresh, secret, detail string }{
+		{"invalid_grant", "old", "used", "private", "invalid_grant. Run mf auth login"},
+		{"invalid_client", "old", "used", "private", "invalid_client"},
+		{"invalid_request", "old", "used", "private", "invalid_request"},
+		{"unauthorized_client", "old", "used", "private", "unauthorized_client"},
+		{"unsupported_grant_type", "old", "used", "private", "unsupported_grant_type"},
+		{"invalid_scope", "old", "used", "private", "invalid_scope"},
+		{"private-code", "old", "used", "private", ""},
+		{"invalid_grant", "invalid_grant", "used", "private", ""},
+		{"invalid_grant", "old", "invalid_grant", "private", ""},
+		{"invalid_client", "old", "used", "invalid_client", ""},
+		{"invalid_grant", "old", "used", "grant", ""},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"error":%q,"error_description":"private-text","error_uri":"private-uri"}`, tc.code)
+			}))
+			defer srv.Close()
+			defer OverrideTokenURL(srv.URL)()
+			cfg := &config.Config{ClientID: "cid", ClientSecret: tc.secret}
+			_, err := RefreshAccessToken(t.Context(), cfg, &Token{AccessToken: tc.access, RefreshToken: tc.refresh})
+			want := failure
+			if tc.detail != "" {
+				want += ": " + tc.detail
+			}
+			if err == nil || err.Error() != want {
+				t.Errorf("refresh error = %v, want %s", err, want)
+			}
+		})
 	}
 }
 
@@ -942,5 +1015,432 @@ func TestHasAnyScope(t *testing.T) {
 	}
 	if HasAnyScope(nil, "x") {
 		t.Error("HasAnyScope(nil, ...) should be false")
+	}
+}
+
+func TestSaveToken_AtomicReplacement(t *testing.T) {
+	cfg := &config.Config{ConfigDir: filepath.Join(t.TempDir(), "config")}
+	old := &Token{AccessToken: "old"}
+	if err := SaveToken(cfg, old); err != nil {
+		t.Fatal(err)
+	}
+	path := TokenPath(cfg)
+	if err := os.Link(path, path+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToken(cfg, &Token{AccessToken: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	for p, mode := range map[string]os.FileMode{cfg.ConfigDir: 0700, path: 0600, path + ".tmp": 0600} {
+		if info, err := os.Stat(p); err != nil || info.Mode().Perm() != mode {
+			t.Errorf("unexpected permissions or missing file: %s", p)
+		}
+	}
+	data, err := os.ReadFile(path + ".tmp")
+	if err != nil || !strings.Contains(string(data), `"old"`) {
+		t.Fatal("previous inode overwritten")
+	}
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToken(cfg, old); err == nil {
+		t.Fatal("expected rename failure")
+	}
+	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 4 {
+		t.Fatal("temporary file leaked or existing file removed")
+	}
+}
+
+func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test", ClientSecret: "private-secret"}
+	if err := SaveToken(cfg, &Token{AccessToken: "private-access", RefreshToken: "private-refresh", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := LoadToken(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(TokenPath(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{200, `{"access_token":"private-\r\n","expires_in":3600}`},
+		{200, `{"access_token":"private-\u0000","expires_in":3600}`},
+		{200, `{"access_token":"private-\u007f","expires_in":3600}`},
+		{200, `{"access_token":"private-new","refresh_token":"private-\t","expires_in":3600}`},
+		{200, `{"access_token":"private-new","refresh_token":"   ","expires_in":3600}`},
+		{200, `{"access_token":"private-new","refresh_token":"private-rotated","expires_in":10}`},
+		{400, "private-access private-refresh private-secret private-body"},
+		{200, `{"expiry":"private-body"}`},
+		{200, `{"refresh_token":"private-body","expires_in":3600}`},
+		{200, `{"access_token":"private-body","expires_in":-1}`},
+		{200, `{"access_token":"private-body","expires_in":0}`},
+		{200, `{"access_token":"private-body","expires_in":null}`},
+		{200, `{"access_token":"private-body","expires_in":"3600"}`},
+		{200, `{"access_token":"private-body","expiry":null}`},
+		{200, `{"access_token":"private-body","expiry":"0001-01-01T00:00:00Z"}`},
+		{200, `{"access_token":"private-body","expires_in":18446747674}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		restore := OverrideTokenURL(srv.URL)
+		updated, _, err := RefreshIfNeeded(t.Context(), cfg, rejected)
+		restore()
+		srv.Close()
+		if err == nil || updated != nil {
+			t.Errorf("accepted invalid response with status %d", tc.status)
+		}
+		for ; err != nil; err = errors.Unwrap(err) {
+			if strings.Contains(err.Error(), "private-") {
+				t.Error("error revealed a credential")
+			}
+		}
+		after, err := os.ReadFile(TokenPath(cfg))
+		if err != nil || string(before) != string(after) {
+			t.Fatal("saved token changed on failure")
+		}
+	}
+}
+
+func TestGetValidToken_ProcessLock(t *testing.T) {
+	const childMode = "mf-test-process-lock"
+	const fixture = "expired-process-lock-fixture"
+	if flag.Arg(0) == childMode {
+		cfg := &config.Config{ConfigDir: "."}
+		if token, err := LoadToken(cfg); err != nil || token.AccessToken != fixture || !token.Expiry.IsZero() {
+			t.Fatal("missing process lock test fixture")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		_, _, err := GetValidToken(ctx, cfg)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("child bypassed token lock")
+		}
+		return
+	}
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	if err := SaveToken(cfg, &Token{AccessToken: fixture}); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(TokenPath(cfg) + ".lock")
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGetValidToken_ProcessLock$", "--", childMode)
+	cmd.Dir = cfg.ConfigDir
+	cmd.Env = []string{"GORACE=atexit_sleep_ms=0"}
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("child lock check failed: %v", err)
+	}
+}
+
+func TestGetValidToken_IgnoresInheritedLockDir(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token.json")
+	const legacy = `{"access_token":"unrelated","expiry":"2099-01-01T00:00:00Z"}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGetValidToken_ProcessLock$")
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"MF_TEST_LOCK_DIR=" + dir, "GORACE=atexit_sleep_ms=0"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("process lock test failed: %v: %s", err, out)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "token.json" {
+		t.Errorf("inherited directory contains %v, want only token.json", entries)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != legacy {
+		t.Error("inherited token.json changed")
+	}
+}
+
+func TestSaveToken_FailureKeepsPreviousContents(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	if err := SaveToken(cfg, &Token{AccessToken: "original", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToken(cfg, &Token{AccessToken: "valid", Expiry: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}); err == nil {
+		t.Fatal("expected serialization failure")
+	}
+	saved, err := LoadToken(cfg)
+	if err != nil || saved.AccessToken != "original" {
+		t.Fatal("previous token lost")
+	}
+	if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 2 {
+		t.Fatal("temporary file left behind")
+	}
+}
+
+func TestSaveToken_RejectsInvalidCredentials(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir()}
+	if err := SaveToken(cfg, &Token{AccessToken: "original", Expiry: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"   ", "private-\r", "private-\n", "private-\x00", "private-\x7f", "private-\t"} {
+		for _, token := range []*Token{{AccessToken: value}, {AccessToken: "new", RefreshToken: value}} {
+			err := SaveToken(cfg, token)
+			if err == nil || strings.Contains(err.Error(), "private-") {
+				t.Fatal("expected safe rejection")
+			}
+			saved, err := LoadToken(cfg)
+			if err != nil || saved.AccessToken != "original" {
+				t.Fatal("invalid credentials replaced saved token")
+			}
+		}
+	}
+}
+
+func TestSaveToken_BearerSyntax(t *testing.T) {
+	for _, tc := range []struct {
+		access string
+		valid  bool
+	}{
+		{"bad,token", false}, {"bad=token", false}, {"=token", false}, {"==", false},
+		{"eyJhbGciOiJIUzI1NiJ9.e30.signature", true}, {"Ab09-_~", true}, {"a+/=", true}, {"aA==", true},
+	} {
+		cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+		original := &Token{AccessToken: "old", RefreshToken: "opaque,=value", Expiry: time.Now().Add(time.Hour)}
+		if err := SaveToken(cfg, original); err != nil {
+			t.Fatal(err)
+		}
+		rejected, err := LoadToken(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(TokenPath(cfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.FormValue("refresh_token") != original.RefreshToken {
+				t.Error("opaque refresh token changed")
+			}
+			fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"new,=value","expires_in":3600}`, tc.access)
+		}))
+		restore := OverrideTokenURL(srv.URL)
+		_, _, refreshErr := RefreshIfNeeded(t.Context(), cfg, rejected)
+		restore()
+		srv.Close()
+		if (refreshErr == nil) != tc.valid {
+			t.Error("unexpected refresh result")
+		}
+		after, err := os.ReadFile(TokenPath(cfg))
+		if err != nil || (!tc.valid && string(before) != string(after)) {
+			t.Fatal("refresh damaged saved credentials")
+		}
+		saveErr := SaveToken(cfg, &Token{AccessToken: tc.access, RefreshToken: "new,=value"})
+		if (saveErr == nil) != tc.valid {
+			t.Error("unexpected save result")
+		}
+		after, err = os.ReadFile(TokenPath(cfg))
+		if err != nil || (!tc.valid && string(before) != string(after)) {
+			t.Fatal("direct save damaged credentials")
+		}
+	}
+}
+
+func TestRemoveToken_AlreadyLoggedOut(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{dir, filepath.Join(dir, "missing")} {
+		if err := RemoveToken(t.Context(), &config.Config{ConfigDir: path}); err != nil {
+			t.Errorf("logout without a token: %v", err)
+		}
+	}
+}
+
+func TestRefreshIfNeeded_SessionLock(t *testing.T) {
+	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+	legacy := &Token{AccessToken: "old", RefreshToken: "opaque", Expiry: time.Now().Add(time.Hour)}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(TokenPath(cfg), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	initial, _, err := GetValidToken(t.Context(), cfg)
+	if err != nil || initial.SessionID == "" {
+		t.Fatal("legacy session not identified")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, change := range []func(context.Context) error{
+			func(ctx context.Context) error { return SaveNewSessionToken(ctx, cfg, legacy) },
+			func(ctx context.Context) error { return RemoveToken(ctx, cfg) },
+		} {
+			ctx, cancel := context.WithTimeout(r.Context(), 50*time.Millisecond)
+			err := change(ctx)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Error("session change bypassed refresh lock")
+			}
+		}
+		fmt.Fprint(w, `{"access_token":"updated","session_id":"foreign","expires_in":3600}`)
+	}))
+	defer srv.Close()
+	defer OverrideTokenURL(srv.URL)()
+	updated, _, err := RefreshIfNeeded(t.Context(), cfg, initial)
+	if err != nil || updated.SessionID != initial.SessionID {
+		t.Fatal("refresh changed session")
+	}
+	if err := SaveNewSessionToken(t.Context(), cfg, updated); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := LoadToken(cfg)
+	if err != nil || saved.SessionID == updated.SessionID {
+		t.Fatal("login reused session")
+	}
+}
+
+func TestGetValidToken_ReadOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, tc := range []struct {
+		name          string
+		lock, expired bool
+	}{
+		{"no lock", false, false}, {"existing lock", true, false}, {"expired", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir()}
+			path := TokenPath(cfg)
+			token := Token{AccessToken: "valid", RefreshToken: "opaque"}
+			if !tc.expired {
+				token.Expiry = time.Now().Add(time.Hour)
+			}
+			data, err := json.Marshal(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.lock {
+				if err := os.WriteFile(path+".lock", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(cfg.ConfigDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(cfg.ConfigDir, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			got, _, err := GetValidToken(t.Context(), cfg)
+			if tc.expired {
+				if !errors.Is(err, os.ErrPermission) || got != nil {
+					t.Error("expected lock permission failure")
+				}
+			} else {
+				if err != nil || got.SessionID != "" || got.Generation != 0 || got.AccessToken != "valid" {
+					t.Fatalf("expected unchanged legacy token: %v", err)
+				}
+				if _, _, err := RefreshIfNeeded(t.Context(), cfg, got); err == nil {
+					t.Error("accepted unidentified session")
+				}
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != string(data) {
+				t.Error("token changed")
+			}
+		})
+	}
+}
+
+func TestRefreshIfNeeded_ReadOnlyExistingLock(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, tc := range []struct {
+		name             string
+		legacy, rejected bool
+	}{
+		{"expired", false, false}, {"legacy expired", true, false},
+		{"401", false, true}, {"legacy 401", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+			token := &Token{AccessToken: "old", RefreshToken: "opaque"}
+			if tc.rejected {
+				token.Expiry = time.Now().Add(time.Hour)
+			}
+			if err := SaveToken(cfg, token); err != nil {
+				t.Fatal(err)
+			}
+			path := TokenPath(cfg)
+			if tc.legacy {
+				data, err := json.Marshal(token)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path + ".lock"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(cfg.ConfigDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(cfg.ConfigDir, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				fmt.Fprint(w, `{"access_token":"new","refresh_token":"rotated","expires_in":3600}`)
+			}))
+			defer srv.Close()
+			defer OverrideTokenURL(srv.URL)()
+			var rejected *Token
+			if tc.rejected {
+				rejected, _, err = GetValidToken(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := RefreshIfNeeded(t.Context(), cfg, rejected); err == nil {
+				t.Error("expected refresh failure")
+			}
+			if n := calls.Load(); n != 0 {
+				t.Errorf("refresh calls = %d, want 0", n)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(before) != string(after) {
+				t.Error("saved contents changed")
+			}
+			if entries, err := os.ReadDir(cfg.ConfigDir); err != nil || len(entries) != 2 {
+				t.Error("unexpected temporary file")
+			}
+		})
 	}
 }

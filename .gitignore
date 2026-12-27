@@ -12,3 +12,4 @@ coverage.html
 dist/
 token.json.lock
 token.json.tmp
+token.json.tmp-*

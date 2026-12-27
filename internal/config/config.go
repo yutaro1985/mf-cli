@@ -106,31 +106,31 @@ func NormalizeInvoiceBaseURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid invoice_base_url %q: %w", raw, err)
+		return "", fmt.Errorf("invalid invoice_base_url: malformed URL")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("invalid invoice_base_url %q: scheme must be http or https", raw)
+		return "", fmt.Errorf("invalid invoice_base_url: scheme must be http or https")
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("invalid invoice_base_url %q: host is required", raw)
+		return "", fmt.Errorf("invalid invoice_base_url: host is required")
 	}
 	// ForceQuery captures inputs like "https://host/?" where there is
 	// no query content but the URL is parsed as having a query
 	// marker; treat that as an invalid query just like a non-empty
 	// RawQuery so the URL composer cannot accidentally emit "?".
 	if u.RawQuery != "" || u.ForceQuery {
-		return "", fmt.Errorf("invalid invoice_base_url %q: query string is not allowed", raw)
+		return "", fmt.Errorf("invalid invoice_base_url: query string is not allowed")
 	}
 	if u.Fragment != "" {
-		return "", fmt.Errorf("invalid invoice_base_url %q: fragment is not allowed", raw)
+		return "", fmt.Errorf("invalid invoice_base_url: fragment is not allowed")
 	}
 	if u.User != nil {
-		return "", fmt.Errorf("invalid invoice_base_url %q: userinfo is not allowed", raw)
+		return "", fmt.Errorf("invalid invoice_base_url: userinfo is not allowed")
 	}
 	path := strings.TrimRight(u.Path, "/")
 	path = strings.TrimSuffix(path, "/api/v3")
 	if path != "" {
-		return "", fmt.Errorf("invalid invoice_base_url %q: must be origin only (no path other than optional /api/v3 suffix)", raw)
+		return "", fmt.Errorf("invalid invoice_base_url: must be origin only (no path other than optional /api/v3 suffix)")
 	}
 	u.Path = ""
 	return u.String(), nil
