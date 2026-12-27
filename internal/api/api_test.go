@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,63 +117,48 @@ func TestAPIError_Error_OperationWithoutErrors(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestParseErrorResponse_ValidJSON(t *testing.T) {
-	body := []byte(`{"errors":[{"code":"not_found","message":"resource not found"}]}`)
-	apiErr := ParseErrorResponse(404, body)
-
-	if apiErr.StatusCode != 404 {
-		t.Errorf("StatusCode = %d, want 404", apiErr.StatusCode)
-	}
-	if len(apiErr.Errors) != 1 {
-		t.Fatalf("len(Errors) = %d, want 1", len(apiErr.Errors))
-	}
-	if apiErr.Errors[0].Code != "not_found" {
-		t.Errorf("Errors[0].Code = %q, want %q", apiErr.Errors[0].Code, "not_found")
-	}
-	if apiErr.Errors[0].Message != "resource not found" {
-		t.Errorf("Errors[0].Message = %q, want %q", apiErr.Errors[0].Message, "resource not found")
-	}
-	if apiErr.RawResponse != "" {
-		t.Errorf("RawResponse should be empty when errors are parsed, got %q", apiErr.RawResponse)
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{400, "invalid_query_parameter_value"},
+		{400, "invalid_query_parameter_combination"},
+		{400, "invalid_request_body_parameter"},
+		{403, "insufficient_permissions"},
+		{404, "resource_not_found"},
+		{409, "no_accounting_period_found"},
+		{429, "too_many_requests"},
+		{500, "operation_timed_out"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			body := []byte(`{"errors":[{"code":"` + tc.code + `","message":"private-message"}]}`)
+			apiErr := ParseErrorResponse(tc.status, body)
+			if apiErr.StatusCode != tc.status || apiErr.RawResponse != "" || len(apiErr.Errors) != 1 || apiErr.Errors[0] != (model.ErrorDetail{Code: tc.code}) {
+				t.Errorf("expected only HTTP %d and code %s", tc.status, tc.code)
+			}
+		})
 	}
 }
 
 func TestParseErrorResponse_MultipleErrors(t *testing.T) {
-	body := []byte(`{"errors":[{"code":"a","message":"msg a"},{"code":"b","message":"msg b"}]}`)
-	apiErr := ParseErrorResponse(422, body)
-
-	if len(apiErr.Errors) != 2 {
-		t.Fatalf("len(Errors) = %d, want 2", len(apiErr.Errors))
-	}
-	if apiErr.Errors[1].Code != "b" {
-		t.Errorf("Errors[1].Code = %q, want %q", apiErr.Errors[1].Code, "b")
+	body := []byte(`{"errors":[{"code":"account_is_disabled","message":"hidden"},{"code":"unknown"},{"code":"office_is_disabled"},{"code":"insufficient_permissions","message":"No access"}]}`)
+	apiErr := parseErrorResponse(403, body, responseSecrets{"office"})
+	want := []model.ErrorDetail{{Code: "account_is_disabled"}, {Code: "insufficient_permissions"}}
+	if !slices.Equal(apiErr.Errors, want) || apiErr.RawResponse != "" || apiErr.Error() != "API error 403: [account_is_disabled]; [insufficient_permissions]" {
+		t.Fatal("expected only safe codes in response order")
 	}
 }
 
-func TestParseErrorResponse_InvalidJSON(t *testing.T) {
-	body := []byte(`this is not json`)
-	apiErr := ParseErrorResponse(500, body)
-
-	if apiErr.StatusCode != 500 {
-		t.Errorf("StatusCode = %d, want 500", apiErr.StatusCode)
-	}
-	if len(apiErr.Errors) != 0 {
-		t.Errorf("len(Errors) = %d, want 0", len(apiErr.Errors))
-	}
-	if apiErr.RawResponse != "this is not json" {
-		t.Errorf("RawResponse = %q, want %q", apiErr.RawResponse, "this is not json")
-	}
-}
-
-func TestParseErrorResponse_EmptyErrorsArray(t *testing.T) {
-	// Valid JSON but empty errors array falls through to RawResponse.
-	body := []byte(`{"errors":[]}`)
-	apiErr := ParseErrorResponse(400, body)
-
-	if len(apiErr.Errors) != 0 {
-		t.Errorf("len(Errors) = %d, want 0", len(apiErr.Errors))
-	}
-	if apiErr.RawResponse != `{"errors":[]}` {
-		t.Errorf("RawResponse = %q, want %q", apiErr.RawResponse, `{"errors":[]}`)
+func TestParseErrorResponse_StatusOnly(t *testing.T) {
+	for _, body := range []string{
+		"this is not json", `{"errors":[]}`, `{"unrelated":"value"}`, `{"errors":[{"code":"not_found"}]}`,
+		`{"errors":[{"code":"internal_error"}]`, `{"errors":[{"code":{"private":true}}]}`,
+		`{"error":"internal_error_suffix","error_description":"private"}`,
+	} {
+		e := ParseErrorResponse(500, []byte(body))
+		if e.StatusCode != 500 || len(e.Errors) != 0 || e.RawResponse != "" || e.Error() != "API error 500" {
+			t.Error("unexpected server data for malformed or unsupported response")
+		}
 	}
 }
 
@@ -697,11 +683,8 @@ func TestParseErrorResponse_OAuthInsufficientScope(t *testing.T) {
 	if apiErr.Errors[0].Code != "insufficient_scope" {
 		t.Errorf("Code = %q", apiErr.Errors[0].Code)
 	}
-	if !strings.Contains(apiErr.Errors[0].Message, "need invoice scope") {
-		t.Errorf("Message = %q", apiErr.Errors[0].Message)
-	}
-	if !strings.Contains(apiErr.Errors[0].Message, "https://docs.example.test/oauth") {
-		t.Errorf("Message missing error_uri: %q", apiErr.Errors[0].Message)
+	if apiErr.Errors[0].Message != "" || apiErr.RawResponse != "" || apiErr.Error() != "API error 403: [insufficient_scope]" {
+		t.Error("expected scope code without a server description or URI")
 	}
 }
 
@@ -710,16 +693,5 @@ func TestParseErrorResponse_OAuthErrorOnly(t *testing.T) {
 	apiErr := ParseErrorResponse(403, body)
 	if len(apiErr.Errors) != 1 || apiErr.Errors[0].Code != "invalid_scope" {
 		t.Errorf("Errors = %+v", apiErr.Errors)
-	}
-}
-
-func TestParseErrorResponse_NonOAuthBodyFallsBackToRaw(t *testing.T) {
-	body := []byte(`{"unrelated":"value"}`)
-	apiErr := ParseErrorResponse(500, body)
-	if len(apiErr.Errors) != 0 {
-		t.Errorf("Errors should be empty: %+v", apiErr.Errors)
-	}
-	if apiErr.RawResponse != string(body) {
-		t.Errorf("RawResponse = %q", apiErr.RawResponse)
 	}
 }

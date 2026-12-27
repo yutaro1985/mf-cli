@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -532,8 +533,8 @@ func TestDo_400_ReturnsAPIError(t *testing.T) {
 	if apiErr.StatusCode != 400 {
 		t.Errorf("StatusCode = %d, want 400", apiErr.StatusCode)
 	}
-	if len(apiErr.Errors) != 1 || apiErr.Errors[0].Code != "invalid" {
-		t.Errorf("Errors = %+v, want code=invalid", apiErr.Errors)
+	if len(apiErr.Errors) != 0 || apiErr.RawResponse != "" || apiErr.Error() != "API error 400" {
+		t.Error("unexpected unknown code or message")
 	}
 }
 
@@ -560,8 +561,8 @@ func TestDo_404_ReturnsAPIError(t *testing.T) {
 	if apiErr.StatusCode != 404 {
 		t.Errorf("StatusCode = %d, want 404", apiErr.StatusCode)
 	}
-	if apiErr.RawResponse != "not found" {
-		t.Errorf("RawResponse = %q, want %q", apiErr.RawResponse, "not found")
+	if apiErr.RawResponse != "" || len(apiErr.Errors) != 0 || apiErr.Error() != "API error 404" {
+		t.Error("expected status only for plain text")
 	}
 }
 
@@ -1294,15 +1295,15 @@ func TestDo_RedactsScopeErrors(t *testing.T) {
 }
 
 func TestDo_RedactsOnlyResponseFields(t *testing.T) {
-	const ordinary = `{"errors":[{"code":"invalid","message":"bad request"}]}`
-	for _, tc := range []struct{ name, token, body, code, message string }{
-		{"prefix", "A", ordinary, "invalid", "bad request"},
-		{"status", "400", ordinary, "invalid", "bad request"},
-		{"raw", "private-token", "rejected private-token", "", ""},
-		{"code", "private-token", `{"errors":[{"code":"private-token","message":"bad request"}]}`, "", ""},
-		{"message", "private-token", `{"errors":[{"code":"invalid","message":"private-secret"}]}`, "", ""},
-		{"scope", "private-token", `{"errors":[{"code":"insufficient_scope","message":"private-token"}]}`, "insufficient_scope", ""},
-		{"oauth", "private-token", `{"error":"invalid_scope","error_description":"private-secret"}`, "invalid_scope", ""},
+	const ordinary = `{"errors":[{"code":"invalid_input","message":"bad request"}]}`
+	for _, tc := range []struct{ name, token, body, code string }{
+		{"prefix", "A", ordinary, "invalid_input"},
+		{"status", "400", ordinary, "invalid_input"},
+		{"raw", "private-token", "rejected private-token", ""},
+		{"code", "private-token", `{"errors":[{"code":"private-token","message":"bad request"}]}`, ""},
+		{"message", "private-token", `{"errors":[{"code":"invalid","message":"private-secret"}]}`, ""},
+		{"scope", "private-token", `{"errors":[{"code":"insufficient_scope","message":"private-token"}]}`, "insufficient_scope"},
+		{"oauth", "private-token", `{"error":"invalid_scope","error_description":"private-secret"}`, "invalid_scope"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1327,11 +1328,8 @@ func TestDo_RedactsOnlyResponseFields(t *testing.T) {
 				}
 				return
 			}
-			if len(apiErr.Errors) != 1 || apiErr.Errors[0].Code != tc.code || apiErr.Errors[0].Message != tc.message {
-				t.Errorf("expected code %s and message %q", tc.code, tc.message)
-			}
-			if tc.message != "" && !strings.Contains(err.Error(), "[invalid] bad request") {
-				t.Error("missing formatted detail")
+			if len(apiErr.Errors) != 1 || apiErr.Errors[0] != (model.ErrorDetail{Code: tc.code}) || err.Error() != "API error 400: ["+tc.code+"]" {
+				t.Errorf("expected only code %s", tc.code)
 			}
 		})
 	}
@@ -1511,16 +1509,16 @@ func TestDo_ResponseCredentials(t *testing.T) {
 		status     int
 		body, want string
 	}{
-		{"authorization wording", false, 403, `{"errors":[{"code":"denied","message":"Authorization failed for this account"}]}`, "[denied] Authorization failed for this account"},
-		{"basic wording", true, 400, `{"errors":[{"code":"plan","message":"Basic plan does not allow this operation"}]}`, "[plan] Basic plan does not allow this operation"},
-		{"retry header", false, 429, `{"errors":[{"code":"limit","message":"slow down"}]}`, "slow down"},
-		{"uri", false, 400, `{"error":"invalid","error_uri":"https://example.test"}`, "see https://example.test"},
-		{"forbidden", false, 403, `{"errors":[{"code":"account_is_disabled","message":"disabled"}]}`, "[account_is_disabled] disabled"},
-		{"replay", true, 400, `{"errors":[{"code":"invalid","message":"bad request"}]}`, "[invalid] bad request"},
+		{"authorization wording", false, 403, `{"errors":[{"code":"denied","message":"Authorization failed for this account"}]}`, "API error 403"},
+		{"basic wording", true, 400, `{"errors":[{"code":"plan","message":"Basic plan does not allow this operation"}]}`, "API error 400"},
+		{"retry header", false, 429, `{"errors":[{"code":"limit","message":"slow down"}]}`, "API error 429"},
+		{"uri", false, 400, `{"error":"invalid","error_uri":"https://example.test"}`, "API error 400"},
+		{"forbidden", false, 403, `{"errors":[{"code":"account_is_disabled","message":"disabled"}]}`, "API error 403: [account_is_disabled]"},
+		{"replay", true, 400, `{"errors":[{"code":"invalid","message":"bad request"}]}`, "API error 400"},
 		{"old", true, 422, "rejected 987654", "API error 422"},
 		{"old refresh", true, 404, "test-refresh", "API error 404"},
 		{"new", true, 500, "private-new", "API error 500"},
-		{"rotated", true, 400, `{"error":"invalid_scope","error_description":"private-rotated"}`, "[invalid_scope]"},
+		{"rotated", true, 400, `{"error":"invalid_scope","error_description":"private-rotated"}`, "API error 400: [invalid_scope]"},
 		{"secret", false, 403, "private-secret", "API error 403"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1548,7 +1546,7 @@ func TestDo_ResponseCredentials(t *testing.T) {
 			defer auth.OverrideTokenURL(srv.URL + "/token")()
 			cfg.BaseURL = srv.URL
 			err := checkPrivateError(t, func() error { _, err := NewClient(cfg, true).Post(t.Context(), "/", nil); return err }, "987654", "test-refresh")
-			if !strings.Contains(err.Error(), tc.want) {
+			if err.Error() != tc.want {
 				t.Errorf("missing %s", tc.want)
 			}
 		})
@@ -1597,25 +1595,22 @@ func TestDo_RedactsExpiredCredentials(t *testing.T) {
 }
 
 func TestDo_RedactsEncodedResponses(t *testing.T) {
-	for _, tc := range []struct {
-		body string
-		safe bool
-	}{
-		{`{"detail":"token-with-\u0026-secret"}`, false},
-		{`{"nested":[{"token-with-\u0026-secret":1}]}`, false},
-		{`{"detail":"token-with-%26-secret"}`, false},
-		{`{"error":"invalid","extra":"token-with-\u0026-secret"}`, false},
-		{`{"detail":"token-with-\u0026-secret"`, false},
-		{"rejected token-with-%26-secret", false},
-		{"100% rejected token-with-%26-secret", false},
-		{`{"detail":"ordinary message"}`, true},
-		{"not found", true},
+	for _, body := range []string{
+		`{"detail":"token-with-\u0026-secret"}`,
+		`{"nested":[{"token-with-\u0026-secret":1}]}`,
+		`{"detail":"token-with-%26-secret"}`,
+		`{"error":"invalid","extra":"token-with-\u0026-secret"}`,
+		`{"detail":"token-with-\u0026-secret"`,
+		"rejected token-with-%26-secret",
+		"100% rejected token-with-%26-secret",
+		`{"detail":"ordinary message"}`,
+		"not found",
 	} {
 		cfg := saveTestToken(t, "valid")
 		cfg.ClientSecret = "token-with-&-secret"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
-			fmt.Fprint(w, tc.body)
+			fmt.Fprint(w, body)
 		}))
 		cfg.BaseURL = srv.URL
 		err := checkPrivateError(t, func() error {
@@ -1627,11 +1622,8 @@ func TestDo_RedactsEncodedResponses(t *testing.T) {
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
 			t.Fatal("expected 400")
 		}
-		if tc.safe && apiErr.RawResponse != tc.body {
-			t.Error("lost safe response")
-		}
-		if !tc.safe && (apiErr.RawResponse != "" || len(apiErr.Errors) > 0) {
-			t.Error("retained encoded credentials")
+		if apiErr.RawResponse != "" || len(apiErr.Errors) > 0 || apiErr.Error() != "API error 400" {
+			t.Error("expected status only for untrusted content")
 		}
 	}
 }
@@ -1643,14 +1635,14 @@ func TestDo_DecodedResponseSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, body, want string }{
-		{"query", "reason=" + url.QueryEscape(nested), ""},
-		{"embedded", fmt.Sprintf(`{"errors":[{"code":"invalid","message":%s}]}`, message), ""},
-		{"bom", "\ufeff" + nested, ""},
-		{"mixed", "100% used, see /help%20center", "100% used, see /help%20center"},
-		{"oauth", `{"error":"quota","error_description":"100% used","error_uri":"/help%20center"}`, "[quota] 100% used (see /help%20center)"},
-		{"plain", "[quota] limit reached", "[quota] limit reached"},
-		{"bom safe", "\ufeff" + `{"errors":[{"code":"quota","message":"limit reached"}]}`, "[quota] limit reached"},
+	for _, tc := range []struct{ name, body string }{
+		{"query", "reason=" + url.QueryEscape(nested)},
+		{"embedded", fmt.Sprintf(`{"errors":[{"code":"invalid","message":%s}]}`, message)},
+		{"bom", "\ufeff" + nested},
+		{"mixed", "100% used, see /help%20center"},
+		{"oauth", `{"error":"quota","error_description":"100% used","error_uri":"/help%20center"}`},
+		{"plain", "[quota] limit reached"},
+		{"bom safe", "\ufeff" + `{"errors":[{"code":"quota","message":"limit reached"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
@@ -1680,12 +1672,8 @@ func TestDo_DecodedResponseSecrets(t *testing.T) {
 			if !errors.As(err, &e) || e.StatusCode != 403 {
 				t.Fatal("expected 403")
 			}
-			if tc.want == "" {
-				if len(e.Errors) != 0 || e.RawResponse != "" || err.Error() != "API error 403" {
-					t.Error("retained encoded credential")
-				}
-			} else if err.Error() != "API error 403: "+tc.want {
-				t.Error("lost safe error detail")
+			if len(e.Errors) != 0 || e.RawResponse != "" || err.Error() != "API error 403" {
+				t.Error("expected status only for untrusted response")
 			}
 		})
 	}
@@ -1744,57 +1732,22 @@ func TestDo_401ReusesSameAccessToken(t *testing.T) {
 	}
 }
 
-func TestContainsSecret_ShortToken(t *testing.T) {
-	if containsSecret("仕訳Aの金額Bが不正です", []string{"AB"}) {
-		t.Error("matched across Japanese text")
-	}
-	for _, s := range []string{
+func TestParseErrorResponse_OnlyCodeSurvives(t *testing.T) {
+	for _, message := range []string{
+		"仕訳Aの金額Bが不正です", "clé\u034f\u20ddtest", "fix yz", "fix\tyz", "fix\nyz", "fix\u034f yz", "100% used, see /help%20center", "see %41", "detail=OkE=",
 		"Bearer x\u200byz", "Bearer x<wbr>yz", "Bearer x\x00yz", "Bearer x%7\u200b9z",
 		"Bearer x\u034fyz", "Bearer x\ufe0fyz", "Bearer x\U000e0100yz", "Bearer x\u3164yz",
 		"Bearer x\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u2800\uffa0yz",
+		"%2525252541", "%252525252541",
 	} {
-		if !containsSecret(s, []string{"xyz"}) {
-			t.Errorf("missed short token in %q", s)
-		}
-	}
-	if !containsSecret("clé\u034f\u20ddtest", []string{"clétest"}) {
-		t.Error("missed non-ASCII secret split by combining marks")
-	}
-	for _, s := range []string{"fix yz", "fix\tyz", "fix\nyz", "fix\u034f yz"} {
-		if containsSecret(s, []string{"xyz"}) {
-			t.Errorf("matched across a word boundary in %q", s)
-		}
-	}
-	if containsSecret("100% used, see /help%20center", []string{"d,s", "e/h", "pce"}) {
-		t.Error("compaction caused a short token match")
-	}
-	if !containsSecret("see %41", []string{"A"}) {
-		t.Error("missed an encoded short token")
-	}
-	if !containsSecret("detail="+base64.StdEncoding.EncodeToString([]byte(":A")), []string{"A"}) {
-		t.Error("missed a prefixed one-byte token in Base64")
-	}
-}
-
-func TestContainsSecret_Bounds(t *testing.T) {
-	secrets := []string{"absent"}
-	for _, n := range []int{5, 6} {
-		value := "%" + strings.Repeat("25", n-1) + "41 "
-		if containsSecret(value, secrets) != (n > 5) {
-			t.Errorf("unexpected result at depth %d", n)
-		}
-	}
-	values := make([]string, 256)
-	for i := range values {
-		values[i] = fmt.Sprint(i)
-	}
-	for _, n := range []int{255, 256} {
-		body, err := json.Marshal(values[:n])
+		data, err := json.Marshal(message)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if containsSecret(string(body), secrets) != (n > 255) {
-			t.Errorf("unexpected result for %d strings", n)
+		body := fmt.Appendf(nil, `{"errors":[{"code":"invalid_input","message":%s}]}`, data)
+		e := parseErrorResponse(400, body, responseSecrets{"AB", "xyz", "clétest", "A"})
+		if len(e.Errors) != 1 || e.Errors[0] != (model.ErrorDetail{Code: "invalid_input"}) || e.RawResponse != "" || e.Error() != "API error 400: [invalid_input]" {
+			t.Error("only the safe code should survive, regardless of the message")
 		}
 	}
 }
@@ -2039,22 +1992,24 @@ func TestDo_Base64ErrorFields(t *testing.T) {
 	const path = "https://example.com/v1/"
 	for _, tc := range []struct {
 		name, token, message string
-		redact               bool
 	}{
-		{"URL path", "new+token/=", "https://example.com/x/" + quoted, true},
-		{"folded", "A", "Ok\r\nE=", true},
-		{"standard slash", "new+token/=", base64.StdEncoding.EncodeToString([]byte("x?é:new+token/=")), true},
-		{"safe URL", "new+token/=", "https://example.com/x/guide", false},
-		{"words", "xyz", "fix\r\nyz", false},
-		{"space", "A", "Ok E=", false},
-		{"escaped path slash", "new+token/=", path + "eD%2FDqTpuZXcrdG9rZW4vPQ==", true},
-		{"literal path slash", "new+token/=", path + "eD/DqTpuZXcrdG9rZW4vPQ==", true},
-		{"context before fold", "A", "reason\r\nOk\r\nE=", true},
-		{"ordinary lines", "_", "not\r\nfound", false},
-		{"ordinary link", "_", path + "help", false},
-		{"ordinary sentence", "_", "request failed. see help", false},
-		{"repeated attempts", "new+token/=", strings.Repeat("YWFh.", 1025), true},
-		{"large candidate", "new+token/=", strings.Repeat("a", 300000), true},
+		{"trailing slash", "new+token/=", path + base64.StdEncoding.EncodeToString([]byte("x?é:new+token/=!!")) + "/"},
+		{"URL fold", "A", path + "Ok\r\nE="},
+		{"ordinary refusal", "_", "No access"},
+		{"URL path", "new+token/=", "https://example.com/x/" + quoted},
+		{"folded", "A", "Ok\r\nE="},
+		{"standard slash", "new+token/=", base64.StdEncoding.EncodeToString([]byte("x?é:new+token/="))},
+		{"safe URL", "new+token/=", "https://example.com/x/guide"},
+		{"words", "xyz", "fix\r\nyz"},
+		{"space", "A", "Ok E="},
+		{"escaped path slash", "new+token/=", path + "eD%2FDqTpuZXcrdG9rZW4vPQ=="},
+		{"literal path slash", "new+token/=", path + "eD/DqTpuZXcrdG9rZW4vPQ=="},
+		{"context before fold", "A", "reason\r\nOk\r\nE="},
+		{"ordinary lines", "_", "not\r\nfound"},
+		{"ordinary link", "_", path + "help"},
+		{"ordinary sentence", "_", "request failed. see help"},
+		{"repeated attempts", "new+token/=", strings.Repeat("YWFh.", 1025)},
+		{"large candidate", "new+token/=", strings.Repeat("a", 300000)},
 	} {
 		for _, format := range []string{"structured", "raw"} {
 			t.Run(tc.name+"/"+format, func(t *testing.T) {
@@ -2069,28 +2024,75 @@ func TestDo_Base64ErrorFields(t *testing.T) {
 				}))
 				defer srv.Close()
 				cfg.BaseURL = srv.URL
-				_, err := NewClient(cfg, false).Get(t.Context(), "/", nil)
+				err := checkPrivateError(t, func() error {
+					_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+					return err
+				}, "denied", tc.message)
 				var e *APIError
 				if !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
 					t.Fatal("expected 403")
 				}
-				if tc.redact {
-					if len(e.Errors) != 0 || e.RawResponse != "" || e.Error() != "API error 403" {
-						t.Error("403 retained encoded credentials")
-					}
-				} else if format == "raw" {
-					if e.RawResponse != tc.message {
-						t.Error("safe raw response discarded")
-					}
-				} else if len(e.Errors) != 1 || e.Errors[0].Message != tc.message {
-					t.Error("safe error message discarded")
+				if len(e.Errors) != 0 || e.RawResponse != "" || e.Error() != "API error 403" || e.Operation != "" {
+					t.Error("expected status only for untrusted details")
 				}
 			})
 		}
 	}
 }
 
-func TestParseErrorResponse_SharedScanLimits(t *testing.T) {
+func TestDo_ResourceErrorCodes(t *testing.T) {
+	for _, tc := range []struct{ name, token, secret, body, want string }{
+		{"known", "valid-token", "fake", `{"errors":[{"code":"account_is_disabled","message":"No access"}]}`, "account_is_disabled"},
+		{"short", "A", "fake", `{"errors":[{"code":"office_is_disabled","message":"A"}]}`, "office_is_disabled"},
+		{"unknown", "token", "fake", `{"errors":[{"code":"denied","message":"No access"}]}`, ""},
+		{"wrong status", "token", "fake", `{"errors":[{"code":"no_authentication_information"}]}`, ""},
+		{"code collision", "account_is_disabled", "fake", `{"errors":[{"code":"account_is_disabled"}]}`, ""},
+		{"secret collision", "token", "permissions", `{"errors":[{"code":"insufficient_permissions"}]}`, ""},
+		{"scope collision", "invalid_scope", "fake", `{"error":"invalid_scope"}`, ""},
+		{"scope from code", "token", "fake", `{"error":"insufficient_scope","error_description":"No access","error_uri":"https://example.com"}`, "insufficient_scope"},
+		{"scope in prose", "token", "fake", `{"error_description":"invalid_scope"}`, ""},
+		{"raw scope", "token", "fake", "invalid_scope", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, tc.token)
+			cfg.ClientSecret = tc.secret
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+				return err
+			}, "No access", "example.com", "denied")
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 403 || e.RawResponse != "" || e.Operation != "" {
+				t.Fatal("expected only safe 403 fields")
+			}
+			want := "API error 403"
+			var details []model.ErrorDetail
+			if tc.want != "" {
+				want += ": [" + tc.want + "]"
+				details = []model.ErrorDetail{{Code: tc.want}}
+			}
+			var buf bytes.Buffer
+			output.PrintError(&buf, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+			var got struct {
+				Error  string              `json:"error"`
+				Status int                 `json:"http_status"`
+				Errors []model.ErrorDetail `json:"errors"`
+			}
+			decoder := json.NewDecoder(&buf)
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&got) != nil || got.Error != want || got.Status != 403 || !slices.Equal(got.Errors, details) || !slices.Equal(e.Errors, details) {
+				t.Errorf("expected CLI JSON with %q and only the matching code", want)
+			}
+		})
+	}
+}
+
+func TestParseErrorResponse_LargeDetails(t *testing.T) {
 	for _, tc := range []struct{ name, message string }{
 		{"duplicate decodes", strings.Repeat("YWFh.", 600)},
 		{"invalid decodes", strings.Repeat("AA-+.", 600)},
@@ -2101,11 +2103,11 @@ func TestParseErrorResponse_SharedScanLimits(t *testing.T) {
 			parse := func(details string) *APIError {
 				return parseErrorResponse(403, []byte(`{"errors":[`+details+`]}`), responseSecrets{"sensitive"})
 			}
-			if e := parse(detail); len(e.Errors) != 1 || e.Errors[0].Message != tc.message {
-				t.Error("discarded a safe detail within the scan limits")
+			if e := parse(detail); len(e.Errors) != 0 || e.RawResponse != "" || e.Error() != "API error 403" {
+				t.Error("retained one untrusted detail")
 			}
 			if e := parse(detail + "," + detail); e.Error() != "API error 403" || len(e.Errors) != 0 || e.RawResponse != "" {
-				t.Error("retained details after exceeding the shared scan limit")
+				t.Error("retained repeated untrusted details")
 			}
 		})
 	}
@@ -2116,29 +2118,28 @@ func TestDo_RedactsSplitCredentials(t *testing.T) {
 	quoted := base64.StdEncoding.EncodeToString([]byte(`"Bearer new+token/="`))
 	for _, tc := range []struct {
 		name, media, body string
-		safe              bool
 	}{
-		{"html", "text/html; charset=utf-8", "new&#43;<wbr>token/=", false},
-		{"xml", "application/xml", "proxy failure", false},
-		{"missing type", "text/plain", "proxy <!-- comment --> <div>failure</div>", false},
-		{"tag", structured, "new&#43;<wbr>token/=", false},
-		{"grapheme joiner", structured, "new+to\u034fken/=", false},
-		{"variation selector", structured, "old-\ufe0ftoken", false},
-		{"hangul filler", structured, "new+to\u3164ken/=", false},
-		{"split percent", structured, "new%2\nBtoken/=", false},
-		{"split entity", structured, "new&#4\n3;token/=", false},
-		{"split escape", structured, "new\\u00<wbr>2\u200bbtoken/=", false},
-		{"comment", structured, "o<!--hidden-->ld-token", false},
-		{"split", structured, "new+to\n k\u200ben/=", false},
-		{"span", structured, "ref<span>resh</span>&amp;value", false},
-		{"base64", structured, base64.StdEncoding.EncodeToString([]byte("Bearer new+token/=")), false},
-		{"base64url", structured, base64.RawURLEncoding.EncodeToString([]byte("old-token")), false},
-		{"quoted", structured, quoted, false},
-		{"prefixed", structured, "trace=" + base64.RawURLEncoding.EncodeToString([]byte("???id: old-token!")), false},
-		{"nested", structured, base64.StdEncoding.EncodeToString([]byte("payload=" + quoted)), false},
-		{"escaped in base64", structured, base64.RawStdEncoding.EncodeToString([]byte("value=refresh%26value")), false},
-		{"inequality", "text/plain", "a < b", true},
-		{"quota", "text/plain", "[quota] limit reached", true},
+		{"html", "text/html; charset=utf-8", "new&#43;<wbr>token/="},
+		{"xml", "application/xml", "proxy failure"},
+		{"missing type", "text/plain", "proxy <!-- comment --> <div>failure</div>"},
+		{"tag", structured, "new&#43;<wbr>token/="},
+		{"grapheme joiner", structured, "new+to\u034fken/="},
+		{"variation selector", structured, "old-\ufe0ftoken"},
+		{"hangul filler", structured, "new+to\u3164ken/="},
+		{"split percent", structured, "new%2\nBtoken/="},
+		{"split entity", structured, "new&#4\n3;token/="},
+		{"split escape", structured, "new\\u00<wbr>2\u200bbtoken/="},
+		{"comment", structured, "o<!--hidden-->ld-token"},
+		{"split", structured, "new+to\n k\u200ben/="},
+		{"span", structured, "ref<span>resh</span>&amp;value"},
+		{"base64", structured, base64.StdEncoding.EncodeToString([]byte("Bearer new+token/="))},
+		{"base64url", structured, base64.RawURLEncoding.EncodeToString([]byte("old-token"))},
+		{"quoted", structured, quoted},
+		{"prefixed", structured, "trace=" + base64.RawURLEncoding.EncodeToString([]byte("???id: old-token!"))},
+		{"nested", structured, base64.StdEncoding.EncodeToString([]byte("payload=" + quoted))},
+		{"escaped in base64", structured, base64.RawStdEncoding.EncodeToString([]byte("value=refresh%26value"))},
+		{"inequality", "text/plain", "a < b"},
+		{"quota", "text/plain", "[quota] limit reached"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := saveTestToken(t, "old-token")
@@ -2174,11 +2175,7 @@ func TestDo_RedactsSplitCredentials(t *testing.T) {
 			if !errors.As(err, &e) || e.StatusCode != 403 {
 				t.Fatal("expected 403")
 			}
-			if tc.safe {
-				if e.RawResponse != tc.body {
-					t.Error("safe text discarded")
-				}
-			} else if e.RawResponse != "" || len(e.Errors) != 0 || err.Error() != "API error 403" {
+			if e.RawResponse != "" || len(e.Errors) != 0 || err.Error() != "API error 403" {
 				t.Error("expected status only")
 			}
 		})
