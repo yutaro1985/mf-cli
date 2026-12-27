@@ -144,6 +144,12 @@ func containsSecret(s string, secrets []string) bool {
 	if len(secrets) == 0 {
 		return false
 	}
+	minBase64Len := 4
+	for _, secret := range secrets {
+		if secret != "" {
+			minBase64Len = min(minBase64Len, base64.RawStdEncoding.EncodedLen(len(secret)))
+		}
+	}
 	type variant struct {
 		value     string
 		compacted bool
@@ -218,7 +224,7 @@ func containsSecret(s string, secrets []string) bool {
 			return true
 		}
 		for part := range strings.FieldsFuncSeq(v, base64Separator) {
-			if len(part) < 4 {
+			if len(part) < minBase64Len || len(part)%4 == 1 {
 				continue
 			}
 			encoding := base64.RawStdEncoding
