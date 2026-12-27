@@ -77,13 +77,13 @@ func NewInvoiceClient(cfg *config.Config, debug bool) (*Client, error) {
 
 // Do executes an HTTP request against the API with authentication, retry, and error handling.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, error) {
-	token, previous, err := auth.GetValidToken(ctx, c.cfg)
+	token, refreshSecrets, err := auth.GetValidToken(ctx, c.cfg)
 	if err != nil {
 		return nil, fmt.Errorf("getting valid token: %w", err)
 	}
 
 	secrets := responseSecrets{token.AccessToken, token.RefreshToken}
-	secrets = append(secrets, previous...)
+	secrets = append(secrets, refreshSecrets...)
 	delay := initialDelay
 	refreshed := false
 	for attempt := 0; ; attempt++ {
@@ -138,9 +138,9 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			return respBody, nil
 		}
 		if status == http.StatusUnauthorized && !refreshed {
-			token, previous, err = auth.RefreshIfNeeded(ctx, c.cfg, token)
+			token, refreshSecrets, err = auth.RefreshIfNeeded(ctx, c.cfg, token)
+			secrets = append(secrets, refreshSecrets...)
 			if err == nil {
-				secrets = append(secrets, previous...)
 				secrets = append(secrets, token.AccessToken, token.RefreshToken)
 				refreshed = true
 				continue

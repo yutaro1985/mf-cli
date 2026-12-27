@@ -324,7 +324,8 @@ func isReadOnlyError(err error) bool {
 	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
 
-// RefreshIfNeeded returns credentials replaced during this call for response redaction.
+// RefreshIfNeeded returns a usable token only on success. Its second result
+// is for redaction even when saving the refreshed credentials fails.
 // A rejected request may only be replayed within its original login.
 func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (*Token, []string, error) {
 	fl, err := lockToken(ctx, cfg)
@@ -383,7 +384,8 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		if rejected == nil && !needsRefresh && isReadOnlyError(err) && token.valid() {
 			return token, nil, nil
 		}
-		return nil, nil, fmt.Errorf("saving token: %w", err)
+		redact := append(previous, candidate.AccessToken, candidate.RefreshToken)
+		return nil, redact, fmt.Errorf("saving token: %w", err)
 	}
 	return &candidate, previous, nil
 }
