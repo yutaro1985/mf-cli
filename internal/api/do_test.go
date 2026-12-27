@@ -1328,12 +1328,18 @@ func TestDo_401ReusesSameAccessToken(t *testing.T) {
 }
 
 func TestContainsSecret_ShortToken(t *testing.T) {
-	for _, s := range []string{"Bearer x\u200byz", "Bearer x<wbr>yz", "Bearer x\x00yz", "Bearer x%7\u200b9z"} {
+	for _, s := range []string{
+		"Bearer x\u200byz", "Bearer x<wbr>yz", "Bearer x\x00yz", "Bearer x%7\u200b9z",
+		"Bearer x\u034fyz", "Bearer x\ufe0fyz", "Bearer x\U000e0100yz", "Bearer x\u3164yz",
+	} {
 		if !containsSecret(s, []string{"xyz"}) {
 			t.Errorf("missed short token in %q", s)
 		}
 	}
-	for _, s := range []string{"fix yz", "fix\tyz", "fix\nyz"} {
+	if !containsSecret("clé\u034f\u20ddtest", []string{"clétest"}) {
+		t.Error("missed non-ASCII secret split by combining marks")
+	}
+	for _, s := range []string{"fix yz", "fix\tyz", "fix\nyz", "fix\u034f yz"} {
 		if containsSecret(s, []string{"xyz"}) {
 			t.Errorf("matched across a word boundary in %q", s)
 		}
@@ -1614,6 +1620,9 @@ func TestDo_RedactsSplitCredentials(t *testing.T) {
 		{"xml", "application/xml", "proxy failure", false},
 		{"missing type", "text/plain", "proxy <!-- comment --> <div>failure</div>", false},
 		{"tag", structured, "new&#43;<wbr>token/=", false},
+		{"grapheme joiner", structured, "new+to\u034fken/=", false},
+		{"variation selector", structured, "old-\ufe0ftoken", false},
+		{"hangul filler", structured, "new+to\u3164ken/=", false},
 		{"split percent", structured, "new%2\nBtoken/=", false},
 		{"split entity", structured, "new&#4\n3;token/=", false},
 		{"split escape", structured, "new\\u00<wbr>2\u200bbtoken/=", false},
