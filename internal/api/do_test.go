@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/beatinaniwa/mf-cli/internal/auth"
 	"github.com/beatinaniwa/mf-cli/internal/config"
+	"github.com/beatinaniwa/mf-cli/internal/model"
 	"github.com/beatinaniwa/mf-cli/internal/output"
 )
 
@@ -1050,6 +1052,65 @@ func TestDo_RedactsRequestFailures(t *testing.T) {
 			})
 			if errors.Unwrap(err) != nil {
 				t.Error("unexpected wrapped request error")
+			}
+		})
+	}
+}
+
+func TestDo_401ErrorCodesInCLIJSON(t *testing.T) {
+	const missing = "no_authentication_information"
+	const invalid = "access_token_is_not_active_or_invalid"
+	for _, tc := range []struct{ name, code, old, next, want string }{
+		{"missing", missing, "old", "", missing},
+		{"invalid", invalid, "old", "", invalid},
+		{"replay missing", missing, "old", "fresh", missing},
+		{"replay invalid", invalid, "old", "fresh", invalid},
+		{"arbitrary", "private-detail", "old", "", ""},
+		{"old credential", missing, missing, "fresh", ""},
+		{"new credential", invalid, "old", invalid, ""},
+		{"scope credential", "invalid_scope", "invalid_scope", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, tc.old)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					if tc.next == "" {
+						http.Error(w, "private-refresh", http.StatusBadRequest)
+						return
+					}
+					fmt.Fprintf(w, `{"access_token":%q,"expires_in":3600}`, tc.next)
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				if tc.next != "" && r.Header.Get("Authorization") == "Bearer "+tc.old {
+					fmt.Fprint(w, `{"error":"insufficient_scope"}`)
+					return
+				}
+				fmt.Fprintf(w, `{"errors":[{"code":%q,"message":"private-message"}],"extra":"private-body"}`, tc.code)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			_, err := NewClient(cfg, false).Get(t.Context(), "/", nil)
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 401 {
+				t.Fatalf("expected 401, got %v", err)
+			}
+			var buf bytes.Buffer
+			output.PrintError(&buf, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+			var result model.ErrorResponse
+			if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if e.RawResponse != "" || strings.Contains(buf.String(), "private-") {
+				t.Fatal("401 exposed server text")
+			}
+			if tc.want == "" {
+				if len(result.Errors) != 0 || strings.Contains(buf.String(), tc.code) {
+					t.Error("401 exposed an unknown code or credential")
+				}
+			} else if len(result.Errors) != 1 || result.Errors[0] != (model.ErrorDetail{Code: tc.want}) {
+				t.Errorf("got %d error details, want only %s", len(result.Errors), tc.want)
 			}
 		})
 	}
