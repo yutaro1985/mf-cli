@@ -3,7 +3,6 @@ package cmd
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -157,7 +156,7 @@ var authLogoutCmd = &cobra.Command{
 			exitError(err, 1)
 		}
 
-		if err := auth.RemoveToken(cmd.Context(), cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := auth.RemoveToken(cmd.Context(), cfg); err != nil {
 			exitError(fmt.Errorf("failed to delete token file: %w", err), 1)
 		}
 

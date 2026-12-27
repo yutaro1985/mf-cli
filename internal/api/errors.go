@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -53,17 +54,41 @@ func ParseErrorResponse(statusCode int, body []byte) *APIError {
 
 type responseSecrets []string
 
-func (secrets responseSecrets) withBase64() responseSecrets {
+func (secrets responseSecrets) withEncodings(clientID, clientSecret string) responseSecrets {
+	// Unpadded variants are also substrings of the padded encodings.
+	addBase64 := func(value string) {
+		data := []byte(value)
+		secrets = append(secrets, base64.RawStdEncoding.EncodeToString(data), base64.RawURLEncoding.EncodeToString(data))
+	}
+	secrets = append(secrets, clientSecret)
 	for _, secret := range secrets {
-		if secret == "" {
-			continue
-		}
-		for _, value := range []string{secret, "Bearer " + secret} {
-			// Unpadded variants are also substrings of the padded encodings.
-			secrets = append(secrets, base64.RawStdEncoding.EncodeToString([]byte(value)), base64.RawURLEncoding.EncodeToString([]byte(value)))
+		if secret != "" {
+			addBase64(secret)
+			addBase64("Bearer " + secret)
 		}
 	}
+	if clientSecret != "" {
+		credentials := clientID + ":" + clientSecret
+		addBase64(credentials)
+		addBase64("Basic " + base64.StdEncoding.EncodeToString([]byte(credentials)))
+	}
 	return secrets
+}
+
+func (secrets responseSecrets) rateLimitOperation(retryAfter string) string {
+	const limited = "rate limited (429)"
+	var value, unit string
+	if seconds, err := strconv.ParseUint(retryAfter, 10, 64); err == nil {
+		value, unit = strconv.FormatUint(seconds, 10), " seconds"
+	} else if date, err := http.ParseTime(retryAfter); err == nil {
+		value = date.UTC().Format(http.TimeFormat)
+	} else {
+		return limited
+	}
+	if secrets.contains(retryAfter, value) {
+		return limited
+	}
+	return limited + ", retry after " + value + unit
 }
 
 func isMarkup(contentType string) bool {

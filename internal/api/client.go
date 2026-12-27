@@ -81,7 +81,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		return nil, fmt.Errorf("getting valid token: %w", err)
 	}
 
-	secrets := responseSecrets{token.AccessToken, token.RefreshToken, c.cfg.ClientSecret}
+	secrets := responseSecrets{token.AccessToken, token.RefreshToken}
 	secrets = append(secrets, previous...)
 	delay := initialDelay
 	refreshed := false
@@ -134,9 +134,8 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		}
 		rateLimited := status == http.StatusTooManyRequests
 		retryAfter := resp.Header.Get("Retry-After")
-		seconds, parseErr := strconv.Atoi(retryAfter)
 		if !refreshed && method == http.MethodGet && attempt < maxRetries && (rateLimited || status >= 500) {
-			if rateLimited && parseErr == nil {
+			if seconds, err := strconv.Atoi(retryAfter); rateLimited && err == nil {
 				delay = time.Duration(seconds) * time.Second
 			}
 			select {
@@ -153,13 +152,10 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		if isMarkup(resp.Header.Get("Content-Type")) {
 			respBody = nil
 		}
-		secrets = secrets.withBase64()
+		secrets = secrets.withEncodings(c.cfg.ClientID, c.cfg.ClientSecret)
 		apiErr := parseErrorResponse(status, respBody, secrets)
 		if rateLimited && method != http.MethodGet {
-			apiErr.Operation = "rate limited (429)"
-			if parseErr == nil && !secrets.contains(retryAfter, strconv.Itoa(seconds)) {
-				apiErr.Operation = fmt.Sprintf("rate limited (429), retry after %d seconds", seconds)
-			}
+			apiErr.Operation = secrets.rateLimitOperation(retryAfter)
 		}
 		return nil, apiErr
 	}

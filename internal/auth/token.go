@@ -87,11 +87,20 @@ func SaveNewSessionToken(ctx context.Context, cfg *config.Config, token *Token) 
 
 func RemoveToken(ctx context.Context, cfg *config.Config) error {
 	fl, err := lockToken(ctx, cfg)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(TokenPath(cfg)); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
 	defer fl.Unlock()
-	return os.Remove(TokenPath(cfg))
+	err = os.Remove(TokenPath(cfg))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func createTokenTemp(cfg *config.Config) (*os.File, error) {
