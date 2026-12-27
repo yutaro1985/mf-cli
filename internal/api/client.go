@@ -91,11 +91,27 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
-		if c.debug {
-			c.logRequest(req)
+		var resp *http.Response
+		send := func(current *auth.Token) {
+			if current.AccessToken != token.AccessToken || current.RefreshToken != token.RefreshToken {
+				secrets = append(secrets, current.AccessToken, current.RefreshToken)
+			}
+			req.Header.Set("Authorization", "Bearer "+current.AccessToken)
+			if c.debug {
+				c.logRequest(req)
+			}
+			resp, err = c.httpClient.Do(req)
 		}
-		resp, err := c.httpClient.Do(req)
+		if refreshed {
+			if lockErr := auth.WithReplayToken(ctx, c.cfg, token.SessionID, send); lockErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, &APIError{StatusCode: http.StatusUnauthorized}
+			}
+		} else {
+			send(token)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

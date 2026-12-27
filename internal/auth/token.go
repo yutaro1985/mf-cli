@@ -274,6 +274,24 @@ func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, []string, e
 	return RefreshIfNeeded(ctx, cfg, nil)
 }
 
+// WithReplayToken keeps login and logout serialized with dispatch of a 401 replay.
+func WithReplayToken(ctx context.Context, cfg *config.Config, sessionID string, send func(*Token)) error {
+	fl, err := lockToken(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer fl.Unlock()
+	current, err := LoadToken(cfg)
+	if err != nil {
+		return err
+	}
+	if sessionID == "" || current.SessionID != sessionID || !current.valid() {
+		return fmt.Errorf("login session changed or expired")
+	}
+	send(current)
+	return nil
+}
+
 func isReadOnlyError(err error) bool {
 	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
