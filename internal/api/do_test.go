@@ -2090,6 +2090,27 @@ func TestDo_Base64ErrorFields(t *testing.T) {
 	}
 }
 
+func TestParseErrorResponse_SharedScanLimits(t *testing.T) {
+	for _, tc := range []struct{ name, message string }{
+		{"duplicate decodes", strings.Repeat("YWFh.", 600)},
+		{"invalid decodes", strings.Repeat("AA-+.", 600)},
+		{"total bytes", strings.Repeat("!", 140000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := fmt.Sprintf(`{"code":"denied","message":%q}`, tc.message)
+			parse := func(details string) *APIError {
+				return parseErrorResponse(403, []byte(`{"errors":[`+details+`]}`), responseSecrets{"sensitive"})
+			}
+			if e := parse(detail); len(e.Errors) != 1 || e.Errors[0].Message != tc.message {
+				t.Error("discarded a safe detail within the scan limits")
+			}
+			if e := parse(detail + "," + detail); e.Error() != "API error 403" || len(e.Errors) != 0 || e.RawResponse != "" {
+				t.Error("retained details after exceeding the shared scan limit")
+			}
+		})
+	}
+}
+
 func TestDo_RedactsSplitCredentials(t *testing.T) {
 	const structured = "application/json"
 	quoted := base64.StdEncoding.EncodeToString([]byte(`"Bearer new+token/="`))
