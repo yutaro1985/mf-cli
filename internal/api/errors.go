@@ -139,6 +139,34 @@ func base64Separator(r rune) bool {
 	return !strings.ContainsRune("+/-_", r)
 }
 
+func addBase64Candidates(text string, minLen int, add func(string) bool) bool {
+	decode := func(part string) bool {
+		if len(part) < minLen || len(part)%4 == 1 {
+			return true
+		}
+		encoding := base64.RawStdEncoding
+		if strings.ContainsAny(part, "-_") {
+			encoding = base64.RawURLEncoding
+		}
+		decoded, err := encoding.DecodeString(part)
+		return err != nil || add(string(decoded))
+	}
+	for part := range strings.FieldsFuncSeq(text, base64Separator) {
+		if !decode(part) {
+			return false
+		}
+		// A slash can be a Base64 digit or a URL path separator.
+		if strings.Contains(part, "/") {
+			for segment := range strings.SplitSeq(part, "/") {
+				if !decode(segment) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func containsSecret(s string, secrets []string) bool {
 	const maxDepth, maxCandidates = 5, 256
 	if len(secrets) == 0 {
@@ -223,15 +251,12 @@ func containsSecret(s string, secrets []string) bool {
 		if strings.Contains(v, `\`) && !add(decodeJSONEscapes(v)) {
 			return true
 		}
-		for part := range strings.FieldsFuncSeq(v, base64Separator) {
-			if len(part) < minBase64Len || len(part)%4 == 1 {
-				continue
-			}
-			encoding := base64.RawStdEncoding
-			if strings.ContainsAny(part, "-_") {
-				encoding = base64.RawURLEncoding
-			}
-			if decoded, err := encoding.DecodeString(part); err == nil && !add(string(decoded)) {
+		if !addBase64Candidates(v, minBase64Len, add) {
+			return true
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			unfolded := strings.ReplaceAll(strings.ReplaceAll(v, "\r", ""), "\n", "")
+			if !addBase64Candidates(unfolded, minBase64Len, add) {
 				return true
 			}
 		}
