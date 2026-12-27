@@ -774,6 +774,25 @@ func TestDo_Concurrent401AndExpiry(t *testing.T) {
 	}
 }
 
+func TestDo_IgnoresInheritedRefreshURL(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	defer srv.Close()
+	cfg := saveTestToken(t, "unrelated")
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDo_Concurrent401AndExpiry$/^process$")
+	child.Dir = cfg.ConfigDir
+	child.Env = []string{"MF_TEST_REFRESH_URL=" + srv.URL, "GORACE=atexit_sleep_ms=0"}
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("refresh test failed: %v: %s", err, out)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("inherited MF_TEST_REFRESH_URL received %d requests, want 0", n)
+	}
+}
+
 func TestDo_RefreshSaveFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

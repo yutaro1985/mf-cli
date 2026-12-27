@@ -39,3 +39,20 @@ func TestAuthLogout_LockNotFound(t *testing.T) {
 		t.Error("logout without a lock changed the token")
 	}
 }
+
+func TestAuthLogout_IgnoresInheritedTestDir(t *testing.T) {
+	dir := t.TempDir()
+	token := filepath.Join(dir, "token.json")
+	if err := os.WriteFile(token, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAuthLogout_LockNotFound$")
+	cmd.Dir = dir
+	cmd.Env = []string{"MF_TEST_LOGOUT_DIR=" + dir, "GORACE=atexit_sleep_ms=0"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("logout test failed: %v: %s", err, out)
+	}
+	if data, err := os.ReadFile(token); err != nil || string(data) != "unrelated" {
+		t.Error("inherited MF_TEST_LOGOUT_DIR caused a token change")
+	}
+}
