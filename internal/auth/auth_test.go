@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -1069,17 +1070,23 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 }
 
 func TestGetValidToken_ProcessLock(t *testing.T) {
-	if dir := os.Getenv("MF_TEST_LOCK_DIR"); dir != "" {
+	const childMode = "mf-test-process-lock"
+	const fixture = "expired-process-lock-fixture"
+	if flag.Arg(0) == childMode {
+		cfg := &config.Config{ConfigDir: "."}
+		if token, err := LoadToken(cfg); err != nil || token.AccessToken != fixture || !token.Expiry.IsZero() {
+			t.Fatal("missing process lock test fixture")
+		}
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
-		_, _, err := GetValidToken(ctx, &config.Config{ConfigDir: dir})
+		_, _, err := GetValidToken(ctx, cfg)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("child bypassed token lock")
 		}
 		return
 	}
 	cfg := &config.Config{ConfigDir: t.TempDir()}
-	if err := SaveToken(cfg, &Token{AccessToken: "expired"}); err != nil {
+	if err := SaveToken(cfg, &Token{AccessToken: fixture}); err != nil {
 		t.Fatal(err)
 	}
 	lock := flock.New(TokenPath(cfg) + ".lock")
@@ -1089,10 +1096,39 @@ func TestGetValidToken_ProcessLock(t *testing.T) {
 	defer lock.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGetValidToken_ProcessLock$")
-	cmd.Env = append(os.Environ(), "MF_TEST_LOCK_DIR="+cfg.ConfigDir, "GORACE=atexit_sleep_ms=0")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGetValidToken_ProcessLock$", "--", childMode)
+	cmd.Dir = cfg.ConfigDir
+	cmd.Env = []string{"GORACE=atexit_sleep_ms=0"}
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("child lock check failed: %v", err)
+	}
+}
+
+func TestGetValidToken_IgnoresInheritedLockDir(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token.json")
+	const legacy = `{"access_token":"unrelated","expiry":"2099-01-01T00:00:00Z"}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGetValidToken_ProcessLock$")
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"MF_TEST_LOCK_DIR=" + dir, "GORACE=atexit_sleep_ms=0"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("process lock test failed: %v: %s", err, out)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "token.json" {
+		t.Errorf("inherited directory contains %v, want only token.json", entries)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != legacy {
+		t.Error("inherited token.json changed")
 	}
 }
 
