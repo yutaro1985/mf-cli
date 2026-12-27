@@ -169,6 +169,54 @@ func TestDo_401_RefreshSuccess_RetrySucceeds(t *testing.T) {
 	}
 }
 
+func TestDo_RefreshWithoutExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantCalls int32
+	}{
+		{"expired", 1},
+		{"401", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "old")
+			if tc.name == "expired" {
+				if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "old", RefreshToken: "test-refresh"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls, refreshes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					if refreshes.Add(1) != 1 || r.PostFormValue("refresh_token") != "test-refresh" {
+						t.Error("unexpected refresh")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","token_type":"Bearer"}`)
+					return
+				}
+				calls.Add(1)
+				if r.Header.Get("Authorization") != "Bearer fresh" {
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			start := time.Now()
+			_, err := NewClient(cfg, false).Post(t.Context(), "/write", nil)
+			if err != nil || calls.Load() != tc.wantCalls || refreshes.Load() != 1 {
+				t.Fatalf("POST error = %v, calls = %d, refreshes = %d", err, calls.Load(), refreshes.Load())
+			}
+			saved, err := auth.LoadToken(cfg)
+			if err != nil || saved.AccessToken != "fresh" || saved.RefreshToken != "rotated" ||
+				saved.Expiry.Before(start.Add(time.Hour)) || saved.Expiry.After(time.Now().Add(time.Hour)) {
+				t.Error("expected both rotated credentials and a one-hour lifetime on disk")
+			}
+		})
+	}
+}
+
 func TestDo_401_RefreshFails_ReturnsOriginalError(t *testing.T) {
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

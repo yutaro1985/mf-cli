@@ -1045,6 +1045,12 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 		{200, `{"expiry":"private-body"}`},
 		{200, `{"refresh_token":"private-body","expires_in":3600}`},
 		{200, `{"access_token":"private-body","expires_in":-1}`},
+		{200, `{"access_token":"private-body","expires_in":0}`},
+		{200, `{"access_token":"private-body","expires_in":null}`},
+		{200, `{"access_token":"private-body","expires_in":"3600"}`},
+		{200, `{"access_token":"private-body","expiry":null}`},
+		{200, `{"access_token":"private-body","expiry":"0001-01-01T00:00:00Z"}`},
+		{200, `{"access_token":"private-body","expires_in":18446747674}`},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(tc.status)
