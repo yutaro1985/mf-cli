@@ -241,7 +241,7 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 		apiErr.Errors = errResp.Errors
 		for _, detail := range apiErr.Errors {
 			if secrets.contains(detail.Code, detail.Message) {
-				return redactedError(apiErr)
+				return secrets.redactedError(apiErr)
 			}
 		}
 		return apiErr
@@ -255,18 +255,18 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 	}
 	if err := json.Unmarshal(body, &oauth); err != nil || (oauth.Error == "" && oauth.ErrorDescription == "") {
 		if markup.Match(body) || secrets.contains(apiErr.RawResponse) {
-			return redactedError(apiErr)
+			return secrets.redactedError(apiErr)
 		}
 		return apiErr
 	}
 	apiErr.Errors = []model.ErrorDetail{{Code: oauth.Error}}
 	if secrets.contains(apiErr.RawResponse, oauth.Error, oauth.ErrorDescription, oauth.ErrorURI) {
-		return redactedError(apiErr)
+		return secrets.redactedError(apiErr)
 	}
 	// The CLI also checks raw responses for scope codes. Never infer one from prose.
 	if secrets != nil && oauth.Error != "insufficient_scope" && oauth.Error != "invalid_scope" &&
 		(strings.Contains(apiErr.RawResponse, "insufficient_scope") || strings.Contains(apiErr.RawResponse, "invalid_scope")) {
-		return redactedError(apiErr)
+		return secrets.redactedError(apiErr)
 	}
 	msg := oauth.ErrorDescription
 	if oauth.ErrorURI != "" {
@@ -280,11 +280,19 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 	return apiErr
 }
 
-func redactedError(apiErr *APIError) *APIError {
+func (secrets responseSecrets) redactedError(apiErr *APIError) *APIError {
 	safe := &APIError{StatusCode: apiErr.StatusCode}
 	for _, detail := range apiErr.Errors {
 		switch detail.Code {
+		case "no_authentication_information", "access_token_is_not_active_or_invalid":
+			if apiErr.StatusCode != http.StatusUnauthorized {
+				continue
+			}
 		case "insufficient_scope", "invalid_scope":
+		default:
+			continue
+		}
+		if !secrets.contains(detail.Code) {
 			safe.Errors = []model.ErrorDetail{{Code: detail.Code}}
 			return safe
 		}

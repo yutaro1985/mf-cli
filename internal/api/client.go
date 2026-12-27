@@ -116,21 +116,17 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			}
 			return respBody, nil
 		}
-		if status == http.StatusUnauthorized {
-			if refreshed {
-				return nil, redactedError(ParseErrorResponse(status, respBody))
-			}
+		if status == http.StatusUnauthorized && !refreshed {
 			token, previous, err = auth.RefreshIfNeeded(ctx, c.cfg, token)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				return nil, redactedError(ParseErrorResponse(status, respBody))
+			if err == nil {
+				secrets = append(secrets, previous...)
+				secrets = append(secrets, token.AccessToken, token.RefreshToken)
+				refreshed = true
+				continue
 			}
-			secrets = append(secrets, previous...)
-			secrets = append(secrets, token.AccessToken, token.RefreshToken)
-			refreshed = true
-			continue
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
 		rateLimited := status == http.StatusTooManyRequests
 		retryAfter := resp.Header.Get("Retry-After")
@@ -153,6 +149,9 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			respBody = nil
 		}
 		secrets = secrets.withEncodings(c.cfg.ClientID, c.cfg.ClientSecret)
+		if status == http.StatusUnauthorized {
+			return nil, secrets.redactedError(ParseErrorResponse(status, respBody))
+		}
 		apiErr := parseErrorResponse(status, respBody, secrets)
 		if rateLimited && method != http.MethodGet {
 			apiErr.Operation = secrets.rateLimitOperation(retryAfter)
