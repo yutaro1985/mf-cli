@@ -170,9 +170,6 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			respBody = nil
 		}
 		secrets = secrets.withEncodings(c.cfg.ClientID, c.cfg.ClientSecret)
-		if status == http.StatusUnauthorized {
-			return nil, secrets.redactedError(ParseErrorResponse(status, respBody))
-		}
 		apiErr := parseErrorResponse(status, respBody, secrets)
 		if rateLimited && method != http.MethodGet {
 			apiErr.Operation = secrets.rateLimitOperation(retryAfter)

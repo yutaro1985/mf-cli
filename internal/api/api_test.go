@@ -126,6 +126,8 @@ func TestParseErrorResponse_ValidJSON(t *testing.T) {
 		{400, "invalid_request_body_parameter"},
 		{403, "insufficient_permissions"},
 		{404, "resource_not_found"},
+		{404, "invalid_request_body_parameter"},
+		{404, "internal_error"},
 		{409, "no_accounting_period_found"},
 		{429, "too_many_requests"},
 		{500, "operation_timed_out"},
