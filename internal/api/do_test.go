@@ -2034,6 +2034,53 @@ func TestDo_ReadOnlyLegacyToken(t *testing.T) {
 	}
 }
 
+func TestDo_Base64ErrorFields(t *testing.T) {
+	quoted := base64.StdEncoding.EncodeToString([]byte(`"Bearer new+token/="`))
+	for _, tc := range []struct {
+		name, token, message string
+		redact               bool
+	}{
+		{"URL path", "new+token/=", "https://example.com/x/" + quoted, true},
+		{"folded", "A", "Ok\r\nE=", true},
+		{"standard slash", "new+token/=", base64.StdEncoding.EncodeToString([]byte("x?é:new+token/=")), true},
+		{"safe URL", "new+token/=", "https://example.com/x/guide", false},
+		{"words", "xyz", "fix\r\nyz", false},
+		{"space", "A", "Ok E=", false},
+	} {
+		for _, format := range []string{"structured", "raw"} {
+			t.Run(tc.name+"/"+format, func(t *testing.T) {
+				cfg := saveTestToken(t, tc.token)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusForbidden)
+					if format == "raw" {
+						fmt.Fprint(w, tc.message)
+						return
+					}
+					fmt.Fprintf(w, `{"errors":[{"code":"denied","message":%q}]}`, tc.message)
+				}))
+				defer srv.Close()
+				cfg.BaseURL = srv.URL
+				_, err := NewClient(cfg, false).Get(t.Context(), "/", nil)
+				var e *APIError
+				if !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
+					t.Fatal("expected 403")
+				}
+				if tc.redact {
+					if len(e.Errors) != 0 || e.RawResponse != "" || e.Error() != "API error 403" {
+						t.Error("403 retained encoded credentials")
+					}
+				} else if format == "raw" {
+					if e.RawResponse != tc.message {
+						t.Error("safe raw response discarded")
+					}
+				} else if len(e.Errors) != 1 || e.Errors[0].Message != tc.message {
+					t.Error("safe error message discarded")
+				}
+			})
+		}
+	}
+}
+
 func TestDo_RedactsSplitCredentials(t *testing.T) {
 	const structured = "application/json"
 	quoted := base64.StdEncoding.EncodeToString([]byte(`"Bearer new+token/="`))
