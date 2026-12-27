@@ -1378,6 +1378,79 @@ func TestDo_401StopsAfterSessionChange(t *testing.T) {
 	}
 }
 
+type replayBody func() error
+
+func (prepare replayBody) MarshalJSON() ([]byte, error) {
+	return []byte("{}"), prepare()
+}
+
+func TestDo_401SessionAtReplay(t *testing.T) {
+	for _, change := range []string{"login", "logout", "during dispatch"} {
+		t.Run(change, func(t *testing.T) {
+			cfg := saveTestToken(t, "old")
+			other := saveTestToken(t, "other")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var posts, refreshes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					refreshes.Add(1)
+					fmt.Fprint(w, `{"access_token":"fresh","expires_in":3600}`)
+					return
+				}
+				if posts.Add(1) == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if change != "during dispatch" {
+					t.Error("replayed POST after session change")
+					return
+				}
+				if err := auth.RemoveToken(ctx, other); err != nil {
+					t.Errorf("independent logout failed: %v", err)
+				}
+				wait, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer stop()
+				if err := auth.RemoveToken(wait, cfg); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("logout during replay = %v, want lock timeout", err)
+				}
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			body := replayBody(func() error {
+				if posts.Load() == 0 {
+					return nil
+				}
+				if tok, err := auth.LoadToken(cfg); err != nil || tok.AccessToken != "fresh" {
+					t.Fatal("expected refresh to finish before replay")
+				}
+				switch change {
+				case "login":
+					return auth.SaveNewSessionToken(ctx, cfg, &auth.Token{AccessToken: "fresh", Expiry: time.Now().Add(time.Hour)})
+				case "logout":
+					return auth.RemoveToken(ctx, cfg)
+				}
+				return nil
+			})
+			_, err := NewClient(cfg, false).Post(ctx, "/write", body)
+			if change == "during dispatch" {
+				if err != nil || posts.Load() != 2 || refreshes.Load() != 1 {
+					t.Fatalf("replay = %v, posts = %d, refreshes = %d", err, posts.Load(), refreshes.Load())
+				}
+				if err := auth.RemoveToken(ctx, cfg); err != nil {
+					t.Errorf("lock not released: %v", err)
+				}
+				return
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != 401 || posts.Load() != 1 || refreshes.Load() != 1 {
+				t.Errorf("session change = %v, posts = %d, refreshes = %d", err, posts.Load(), refreshes.Load())
+			}
+		})
+	}
+}
+
 func TestDo_RedactsBasicCredentials(t *testing.T) {
 	for _, tc := range []struct{ name, id, format, want string }{
 		{"header", "a", "%s", "API error 403"},
