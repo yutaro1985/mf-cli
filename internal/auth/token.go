@@ -207,6 +207,33 @@ func refreshError(status int, body []byte, secrets ...string) error {
 
 // RefreshAccessToken exchanges a refresh token for a new access token.
 func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (*Token, error) {
+	updated, _, err := refreshAccessToken(ctx, cfg, token)
+	return updated, err
+}
+
+type refreshResponse struct {
+	Token
+	ExpiresIn json.RawMessage `json:"expires_in"`
+	Expiry    json.RawMessage `json:"expiry"`
+}
+
+func refreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (*Token, []string, error) {
+	body, err := requestRefresh(ctx, cfg, token)
+	if err != nil {
+		return nil, nil, err
+	}
+	var response refreshResponse
+	err = json.Unmarshal(body, &response)
+	// A type error in another field can leave both credentials decoded.
+	secrets := []string{response.AccessToken, response.RefreshToken}
+	if err != nil {
+		return nil, secrets, fmt.Errorf("invalid refresh response")
+	}
+	updated, err := response.validatedToken(token)
+	return updated, secrets, err
+}
+
+func requestRefresh(ctx context.Context, cfg *config.Config, token *Token) ([]byte, error) {
 	if err := cfg.RequireClientID(); err != nil {
 		return nil, fmt.Errorf("cannot refresh token: %w", err)
 	}
@@ -263,14 +290,10 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 	if resp.StatusCode != http.StatusOK {
 		return nil, refreshError(resp.StatusCode, body, token.AccessToken, token.RefreshToken, cfg.ClientSecret)
 	}
-	var response struct {
-		Token
-		ExpiresIn json.RawMessage `json:"expires_in"`
-		Expiry    json.RawMessage `json:"expiry"`
-	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, fmt.Errorf("invalid refresh response")
-	}
+	return body, nil
+}
+
+func (response *refreshResponse) validatedToken(token *Token) (*Token, error) {
 	newToken := response.Token
 	if response.ExpiresIn != nil {
 		if err := json.Unmarshal(response.ExpiresIn, &newToken.ExpiresIn); err != nil ||
@@ -325,7 +348,7 @@ func isReadOnlyError(err error) bool {
 }
 
 // RefreshIfNeeded returns a usable token only on success. Its second result
-// is for redaction even when saving the refreshed credentials fails.
+// is for redaction even when validation or persistence fails.
 // A rejected request may only be replayed within its original login.
 func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (*Token, []string, error) {
 	fl, err := lockToken(ctx, cfg)
@@ -362,13 +385,13 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		return nil, nil, err
 	}
 	if needsRefresh {
-		updated, err := RefreshAccessToken(ctx, cfg, token)
+		previous = []string{token.AccessToken, token.RefreshToken}
+		updated, received, err := refreshAccessToken(ctx, cfg, token)
 		if err != nil {
 			_ = tmp.Close()
 			os.Remove(tmp.Name())
-			return nil, nil, err
+			return nil, append(previous, received...), err
 		}
-		previous = []string{token.AccessToken, token.RefreshToken}
 		updated.SessionID = token.SessionID
 		updated.Generation = token.Generation + 1
 		token = updated
