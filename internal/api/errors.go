@@ -133,7 +133,10 @@ func (secrets responseSecrets) contains(values ...string) bool {
 }
 
 func base64Separator(r rune) bool {
-	return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("+/-_", r))
+	if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+		return false
+	}
+	return !strings.ContainsRune("+/-_", r)
 }
 
 func containsSecret(s string, secrets []string) bool {

@@ -304,22 +304,20 @@ func GetValidToken(ctx context.Context, cfg *config.Config) (*Token, []string, e
 	return RefreshIfNeeded(ctx, cfg, nil)
 }
 
-// WithReplayToken keeps login and logout serialized with dispatch of a 401 replay.
-func WithReplayToken(ctx context.Context, cfg *config.Config, sessionID string, send func(*Token)) error {
+var ErrSessionChanged = errors.New("login session changed")
+
+// Replay serializes dispatch with login and logout until response headers arrive.
+func Replay(ctx context.Context, cfg *config.Config, sessionID string, send func(*Token) (*http.Response, error)) (*http.Response, error) {
 	fl, err := lockToken(ctx, cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer fl.Unlock()
 	current, err := LoadToken(cfg)
-	if err != nil {
-		return err
+	if err != nil || sessionID == "" || current.SessionID != sessionID || !current.valid() {
+		return nil, ErrSessionChanged
 	}
-	if sessionID == "" || current.SessionID != sessionID || !current.valid() {
-		return fmt.Errorf("login session changed or expired")
-	}
-	send(current)
-	return nil
+	return send(current)
 }
 
 func isReadOnlyError(err error) bool {
@@ -344,7 +342,7 @@ func RefreshIfNeeded(ctx context.Context, cfg *config.Config, rejected *Token) (
 		return nil, nil, err
 	}
 	if rejected != nil && (token.SessionID == "" || token.SessionID != rejected.SessionID) {
-		return nil, nil, fmt.Errorf("login session changed")
+		return nil, nil, ErrSessionChanged
 	}
 	var previous []string
 	unchanged := rejected != nil && token.Generation <= rejected.Generation &&

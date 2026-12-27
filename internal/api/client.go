@@ -91,8 +91,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		if err != nil {
 			return nil, err
 		}
-		var resp *http.Response
-		send := func(current *auth.Token) {
+		send := func(current *auth.Token) (*http.Response, error) {
 			if current.AccessToken != token.AccessToken || current.RefreshToken != token.RefreshToken {
 				secrets = append(secrets, current.AccessToken, current.RefreshToken)
 			}
@@ -100,17 +99,13 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			if c.debug {
 				c.logRequest(req)
 			}
-			resp, err = c.httpClient.Do(req)
+			return c.httpClient.Do(req)
 		}
+		var resp *http.Response
 		if refreshed {
-			if lockErr := auth.WithReplayToken(ctx, c.cfg, token.SessionID, send); lockErr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				return nil, &APIError{StatusCode: http.StatusUnauthorized}
-			}
+			resp, err = auth.Replay(ctx, c.cfg, token.SessionID, send)
 		} else {
-			send(token)
+			resp, err = send(token)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -118,6 +113,9 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
 				return nil, context.DeadlineExceeded
+			}
+			if errors.Is(err, auth.ErrSessionChanged) {
+				return nil, &APIError{StatusCode: http.StatusUnauthorized}
 			}
 			return nil, fmt.Errorf("executing request failed")
 		}
