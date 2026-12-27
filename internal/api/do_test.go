@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -655,10 +657,21 @@ func TestDelete_CallsDo(t *testing.T) {
 }
 
 func TestDo_Concurrent401AndExpiry(t *testing.T) {
-	if server := os.Getenv("MF_TEST_REFRESH_URL"); server != "" {
+	const childMode = "mf-test-refresh"
+	if flag.Arg(0) == childMode {
+		addr, err := netip.ParseAddrPort(flag.Arg(1))
+		if err != nil || !addr.Addr().IsLoopback() {
+			t.Fatal("expected loopback test server")
+		}
+		server := "http://" + addr.String()
 		defer auth.OverrideTokenURL(server + "/token")()
 		cfg := &config.Config{ConfigDir: ".", ClientID: "test-client", BaseURL: server}
-		body, err := NewClient(cfg, false).Get(t.Context(), "/resource", nil)
+		if tok, err := auth.LoadToken(cfg); err != nil || tok.AccessToken != "expired" || tok.RefreshToken != "latest" {
+			t.Fatal("missing expired test token")
+		}
+		client := NewClient(cfg, false)
+		client.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		body, err := client.Get(t.Context(), "/resource", nil)
 		if err != nil || string(body) != "ok" {
 			t.Fatalf("child request failed: %v", err)
 		}
@@ -744,9 +757,9 @@ func TestDo_Concurrent401AndExpiry(t *testing.T) {
 				}
 			}
 			if tc.name == "process" {
-				child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDo_Concurrent401AndExpiry$")
+				child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDo_Concurrent401AndExpiry$", "--", childMode, srv.Listener.Addr().String())
 				child.Dir = cfg.ConfigDir
-				child.Env = []string{"MF_TEST_REFRESH_URL=" + srv.URL, "GORACE=atexit_sleep_ms=0"}
+				child.Env = []string{"GORACE=atexit_sleep_ms=0"}
 				go func() { results <- child.Run() }()
 			} else {
 				for range tc.expired {
