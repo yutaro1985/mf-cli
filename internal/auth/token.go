@@ -179,6 +179,32 @@ func (t *Token) validCredentials() bool {
 
 func (t *Token) valid() bool { return t.validCredentials() && !t.IsExpired() }
 
+const maxRefreshErrorSize = 64 << 10
+
+func refreshError(status int, body []byte, secrets ...string) error {
+	failure := fmt.Errorf("token refresh failed (status %d)", status)
+	var response struct {
+		Code string `json:"error"`
+	}
+	if len(body) > maxRefreshErrorSize || json.Unmarshal(body, &response) != nil {
+		return failure
+	}
+	detail := response.Code
+	switch detail {
+	case "invalid_grant":
+		detail += ". Run mf auth login"
+	case "invalid_request", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope":
+	default:
+		return failure
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(detail, secret) {
+			return failure
+		}
+	}
+	return fmt.Errorf("%w: %s", failure, detail)
+}
+
 // RefreshAccessToken exchanges a refresh token for a new access token.
 func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (*Token, error) {
 	if err := cfg.RequireClientID(); err != nil {
@@ -220,10 +246,11 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 	}
 	defer resp.Body.Close()
 
+	var reader io.Reader = resp.Body
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token refresh failed (status %d)", resp.StatusCode)
+		reader = io.LimitReader(reader, maxRefreshErrorSize+1)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -232,6 +259,9 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 			return nil, context.DeadlineExceeded
 		}
 		return nil, fmt.Errorf("reading refresh response failed")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, refreshError(resp.StatusCode, body, token.AccessToken, token.RefreshToken, cfg.ClientSecret)
 	}
 	var response struct {
 		Token
