@@ -132,6 +132,10 @@ func (secrets responseSecrets) contains(values ...string) bool {
 	return false
 }
 
+func base64Separator(r rune) bool {
+	return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("+/-_", r))
+}
+
 func containsSecret(s string, secrets []string) bool {
 	const maxDepth, maxCandidates = 5, 256
 	if len(secrets) == 0 {
@@ -209,6 +213,18 @@ func containsSecret(s string, secrets []string) bool {
 		}
 		if strings.Contains(v, `\`) && !add(decodeJSONEscapes(v)) {
 			return true
+		}
+		for part := range strings.FieldsFuncSeq(v, base64Separator) {
+			if len(part) < 4 {
+				continue
+			}
+			encoding := base64.RawStdEncoding
+			if strings.ContainsAny(part, "-_") {
+				encoding = base64.RawURLEncoding
+			}
+			if decoded, err := encoding.DecodeString(part); err == nil && !add(string(decoded)) {
+				return true
+			}
 		}
 		v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "\ufeff"))
 		if v == "" || !strings.ContainsAny(v[:1], `[{"`) || !json.Valid([]byte(v)) {
