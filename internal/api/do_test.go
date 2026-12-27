@@ -1771,6 +1771,9 @@ func TestContainsSecret_ShortToken(t *testing.T) {
 	if !containsSecret("see %41", []string{"A"}) {
 		t.Error("missed an encoded short token")
 	}
+	if !containsSecret("detail="+base64.StdEncoding.EncodeToString([]byte(":A")), []string{"A"}) {
+		t.Error("missed a prefixed one-byte token in Base64")
+	}
 }
 
 func TestContainsSecret_Bounds(t *testing.T) {
