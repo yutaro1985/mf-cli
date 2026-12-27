@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -653,12 +655,22 @@ func TestDelete_CallsDo(t *testing.T) {
 }
 
 func TestDo_Concurrent401AndExpiry(t *testing.T) {
+	if server := os.Getenv("MF_TEST_REFRESH_URL"); server != "" {
+		defer auth.OverrideTokenURL(server + "/token")()
+		cfg := &config.Config{ConfigDir: ".", ClientID: "test-client", BaseURL: server}
+		body, err := NewClient(cfg, false).Get(t.Context(), "/resource", nil)
+		if err != nil || string(body) != "ok" {
+			t.Fatalf("child request failed: %v", err)
+		}
+		return
+	}
 	for _, tc := range []struct {
 		name              string
 		rejected, expired int
 		refresh           string
 	}{
 		{"mixed", 2, 2, "latest"},
+		{"process", 1, 1, "latest"},
 		{"401", 2, 0, "test-refresh"},
 		{"expiry", 0, 2, "latest"},
 	} {
@@ -671,7 +683,10 @@ func TestDo_Concurrent401AndExpiry(t *testing.T) {
 			var refreshes atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/token" {
-					refreshes.Add(1)
+					if refreshes.Add(1) == 1 && tc.name == "process" {
+						// Return 401 while the child is refreshing the expired token.
+						close(release)
+					}
 					if r.FormValue("refresh_token") != tc.refresh {
 						t.Error("used stale refresh token")
 					}
@@ -728,10 +743,17 @@ func TestDo_Concurrent401AndExpiry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for range tc.expired {
-				go get()
+			if tc.name == "process" {
+				child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDo_Concurrent401AndExpiry$")
+				child.Dir = cfg.ConfigDir
+				child.Env = []string{"MF_TEST_REFRESH_URL=" + srv.URL, "GORACE=atexit_sleep_ms=0"}
+				go func() { results <- child.Run() }()
+			} else {
+				for range tc.expired {
+					go get()
+				}
+				close(release)
 			}
-			close(release)
 			for range tc.rejected + tc.expired {
 				if err := <-results; err != nil {
 					t.Error(err)
@@ -747,6 +769,72 @@ func TestDo_Concurrent401AndExpiry(t *testing.T) {
 			get()
 			if err := <-results; err != nil {
 				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestDo_RefreshSaveFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		requests int32
+	}{
+		{"401", 1},
+		{"expiry", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
+			token := &auth.Token{AccessToken: "old", RefreshToken: "original"}
+			if tc.name == "401" {
+				token.Expiry = time.Now().Add(time.Hour)
+			}
+			if err := auth.SaveToken(cfg, token); err != nil {
+				t.Fatal(err)
+			}
+			path := auth.TokenPath(cfg)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var refreshes, requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/token" {
+					requests.Add(1)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				refreshes.Add(1)
+				// Unlink the reserved file so the final rename fails after a successful refresh.
+				tmp, err := filepath.Glob(path + ".tmp-*")
+				if err != nil || len(tmp) != 1 {
+					t.Error("expected one reserved token file")
+				} else if err := os.Remove(tmp[0]); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			_, err = NewClient(cfg, false).Post(t.Context(), "/resource", nil)
+			if tc.name == "401" {
+				var e *APIError
+				if !errors.As(err, &e) || e.StatusCode != 401 {
+					t.Error("expected original 401 after save failure")
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected save failure, got %v", err)
+			}
+			if refreshes.Load() != 1 || requests.Load() != tc.requests {
+				t.Errorf("refreshes = %d, requests = %d, want 1 and %d", refreshes.Load(), requests.Load(), tc.requests)
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+				t.Error("save failure changed the previous token")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := auth.RemoveToken(ctx, cfg); err != nil {
+				t.Errorf("logout could not acquire the lock: %v", err)
 			}
 		})
 	}
