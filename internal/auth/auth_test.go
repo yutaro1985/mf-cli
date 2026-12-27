@@ -1148,6 +1148,15 @@ func TestSaveToken_BearerSyntax(t *testing.T) {
 	}
 }
 
+func TestRemoveToken_AlreadyLoggedOut(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{dir, filepath.Join(dir, "missing")} {
+		if err := RemoveToken(t.Context(), &config.Config{ConfigDir: path}); err != nil {
+			t.Errorf("logout without a token: %v", err)
+		}
+	}
+}
+
 func TestRefreshIfNeeded_SessionLock(t *testing.T) {
 	cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
 	legacy := &Token{AccessToken: "old", RefreshToken: "opaque", Expiry: time.Now().Add(time.Hour)}

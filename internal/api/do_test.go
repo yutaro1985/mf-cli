@@ -363,6 +363,42 @@ func TestDo_POST_429_ReturnsErrorWithRetryAfter(t *testing.T) {
 	}
 }
 
+func TestDo_POST_429_RetryAfterDate(t *testing.T) {
+	const date = "Sun, 06 Nov 1994 08:49:37 GMT"
+	const legacy = "Sunday, 06-Nov-94 08:49:37 GMT"
+	const limited = "rate limited (429)"
+	for _, tc := range []struct{ name, retry, token, want string }{
+		{"date", date, "valid-token", limited + ", retry after " + date},
+		{"legacy", legacy, "valid-token", limited + ", retry after " + date},
+		{"secret in original", legacy, "Sunday", limited},
+		{"secret in normalized", legacy, "1994", limited},
+		{"trailing text", date + " private-data", "valid-token", limited},
+		{"arbitrary", "private-data", "valid-token", limited},
+		{"negative", "-1", "valid-token", limited},
+		{"signed", "+1", "valid-token", limited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Retry-After", tc.retry)
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer srv.Close()
+			cfg := saveTestToken(t, tc.token)
+			cfg.BaseURL = srv.URL
+			_, err := NewClient(cfg, false).Post(t.Context(), "/", nil)
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 429 || calls.Load() != 1 {
+				t.Fatal("expected one request returning 429")
+			}
+			if e.Operation != tc.want {
+				t.Errorf("Operation = %q, want %q", e.Operation, tc.want)
+			}
+		})
+	}
+}
+
 func TestDo_POST_429_Markup(t *testing.T) {
 	for _, tc := range []struct{ media, retry, want string }{
 		{"text/html", "30", "rate limited (429), retry after 30 seconds"},
@@ -1082,6 +1118,59 @@ func TestDo_401StopsAfterSessionChange(t *testing.T) {
 				}
 			} else if err != nil || saved.AccessToken != "replacement" {
 				t.Error("login overwritten")
+			}
+		})
+	}
+}
+
+func TestDo_RedactsBasicCredentials(t *testing.T) {
+	for _, tc := range []struct{ name, id, format, want string }{
+		{"header", "a", "%s", "API error 403"},
+		{"escaped", "ab", `{"error":"invalid_scope","error_description":%q}`, "API error 403: [invalid_scope]"},
+		{"base64url", "abc", `{"errors":[{"code":"denied","message":%q}]}`, "API error 403"},
+		{"encoded header", "abcd", "%s", "API error 403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: tc.id, ClientSecret: "???~~~+secret"}
+			if err := auth.SaveToken(cfg, &auth.Token{AccessToken: "old", RefreshToken: "refresh"}); err != nil {
+				t.Fatal(err)
+			}
+			credentials := []byte(tc.id + ":" + cfg.ClientSecret)
+			header := "Basic " + base64.StdEncoding.EncodeToString(credentials)
+			reflected := header
+			switch tc.name {
+			case "escaped":
+				reflected = url.QueryEscape(header)
+			case "base64url":
+				reflected = base64.RawURLEncoding.EncodeToString(credentials)
+			case "encoded header":
+				reflected = base64.StdEncoding.EncodeToString([]byte(header))
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					if r.Header.Get("Authorization") != header {
+						t.Error("missing Basic credentials on refresh")
+					}
+					fmt.Fprint(w, `{"access_token":"fresh","expires_in":3600}`)
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprintf(w, tc.format, reflected)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			err := checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Get(t.Context(), "/", nil)
+				var e *APIError
+				if errors.As(err, &e) {
+					output.PrintError(os.Stderr, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+				}
+				return err
+			}, reflected, cfg.ClientSecret)
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 403 || e.RawResponse != "" || strings.TrimSpace(e.Error()) != tc.want {
+				t.Error("expected sanitized 403 preserving any scope code")
 			}
 		})
 	}
