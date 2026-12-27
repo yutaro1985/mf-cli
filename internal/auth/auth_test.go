@@ -675,6 +675,41 @@ func TestRefreshAccessToken_ServerError(t *testing.T) {
 	}
 }
 
+func TestRefreshAccessToken_OAuthErrors(t *testing.T) {
+	const failure = "token refresh failed (status 400)"
+	for _, tc := range []struct{ code, access, refresh, secret, detail string }{
+		{"invalid_grant", "old", "used", "private", "invalid_grant. Run mf auth login"},
+		{"invalid_client", "old", "used", "private", "invalid_client"},
+		{"invalid_request", "old", "used", "private", "invalid_request"},
+		{"unauthorized_client", "old", "used", "private", "unauthorized_client"},
+		{"unsupported_grant_type", "old", "used", "private", "unsupported_grant_type"},
+		{"invalid_scope", "old", "used", "private", "invalid_scope"},
+		{"private-code", "old", "used", "private", ""},
+		{"invalid_grant", "invalid_grant", "used", "private", ""},
+		{"invalid_grant", "old", "invalid_grant", "private", ""},
+		{"invalid_client", "old", "used", "invalid_client", ""},
+		{"invalid_grant", "old", "used", "grant", ""},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"error":%q,"error_description":"private-text","error_uri":"private-uri"}`, tc.code)
+			}))
+			defer srv.Close()
+			defer OverrideTokenURL(srv.URL)()
+			cfg := &config.Config{ClientID: "cid", ClientSecret: tc.secret}
+			_, err := RefreshAccessToken(t.Context(), cfg, &Token{AccessToken: tc.access, RefreshToken: tc.refresh})
+			want := failure
+			if tc.detail != "" {
+				want += ": " + tc.detail
+			}
+			if err == nil || err.Error() != want {
+				t.Errorf("refresh error = %v, want %s", err, want)
+			}
+		})
+	}
+}
+
 func TestRefreshAccessToken_PreservesNewRefreshToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
