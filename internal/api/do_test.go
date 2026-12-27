@@ -947,6 +947,73 @@ func TestDo_RefreshSaveFailure(t *testing.T) {
 	}
 }
 
+func TestDo_RefreshValidationFailure(t *testing.T) {
+	const scope = "invalid_scope"
+	for _, tc := range []struct {
+		name, access, refresh, fields string
+		wantCode                      bool
+	}{
+		{"short refresh collision", "fresh", scope, `"expires_in":10`, false},
+		{"short access collision", scope, "private-rotated", `"expires_in":10`, false},
+		{"short safe", "fresh", "private-rotated", `"expires_in":10`, true},
+		{"invalid lifetime", "fresh", scope, `"expires_in":null`, false},
+		{"invalid expiry", scope, "private-rotated", `"expiry":"bad"`, false},
+		{"invalid bearer", "private-,", scope, `"expires_in":3600`, false},
+		{"invalid refresh", scope, "private- ", `"expires_in":3600`, false},
+		{"partial decode", "fresh", scope, `"scopes":1`, false},
+		{"partial decode safe", "fresh", "private-rotated", `"scopes":1`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := saveTestToken(t, "private-old")
+			path := auth.TokenPath(cfg)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var refreshes, requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					refreshes.Add(1)
+					fmt.Fprintf(w, `{"access_token":%q,"refresh_token":%q,%s}`, tc.access, tc.refresh, tc.fields)
+					return
+				}
+				requests.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(w, `{"errors":[{"code":"invalid_scope","message":"private-message"}]}`)
+			}))
+			defer srv.Close()
+			defer auth.OverrideTokenURL(srv.URL + "/token")()
+			cfg.BaseURL = srv.URL
+			err = checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Post(t.Context(), "/resource", nil)
+				return err
+			}, tc.access, tc.refresh)
+			var e *APIError
+			if !errors.As(err, &e) || e.StatusCode != 401 || e.RawResponse != "" || e.Operation != "" {
+				t.Fatal("expected original 401 without server text")
+			}
+			var want []model.ErrorDetail
+			if tc.wantCode {
+				want = []model.ErrorDetail{{Code: scope}}
+			}
+			if !slices.Equal(e.Errors, want) {
+				t.Error("unexpected scope signal")
+			}
+			if refreshes.Load() != 1 || requests.Load() != 1 {
+				t.Error("expected one refresh and no replay")
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+				t.Error("invalid refresh changed the previous token")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := auth.RemoveToken(ctx, cfg); err != nil {
+				t.Errorf("logout could not acquire the lock: %v", err)
+			}
+		})
+	}
+}
+
 func TestDo_401LockAndCancellation(t *testing.T) {
 	first := saveTestToken(t, "first")
 	other := saveTestToken(t, "other")

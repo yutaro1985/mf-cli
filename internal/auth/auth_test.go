@@ -1076,6 +1076,7 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 		{200, `{"access_token":"private-\u007f","expires_in":3600}`},
 		{200, `{"access_token":"private-new","refresh_token":"private-\t","expires_in":3600}`},
 		{200, `{"access_token":"private-new","refresh_token":"   ","expires_in":3600}`},
+		{200, `{"access_token":"private-new","refresh_token":"private-rotated","expires_in":10}`},
 		{400, "private-access private-refresh private-secret private-body"},
 		{200, `{"expiry":"private-body"}`},
 		{200, `{"refresh_token":"private-body","expires_in":3600}`},
@@ -1092,10 +1093,10 @@ func TestRefreshIfNeeded_FailurePreservesToken(t *testing.T) {
 			fmt.Fprint(w, tc.body)
 		}))
 		restore := OverrideTokenURL(srv.URL)
-		_, _, err := RefreshIfNeeded(t.Context(), cfg, rejected)
+		updated, _, err := RefreshIfNeeded(t.Context(), cfg, rejected)
 		restore()
 		srv.Close()
-		if err == nil {
+		if err == nil || updated != nil {
 			t.Errorf("accepted invalid response with status %d", tc.status)
 		}
 		for ; err != nil; err = errors.Unwrap(err) {
