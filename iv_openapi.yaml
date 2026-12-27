@@ -1,7 +1,7 @@
 # Source: https://invoice.moneyforward.com/docs/api/v3/reference/iv_web_api.yaml
-# Retrieved: 2026-05-08
+# Retrieved: 2026-12-28
 # info.version: 3.6.0
-# Upstream SHA-256: 28914fc04aad8853631ae04dee4db293c02580ec244a16d6ef00d41303152f81
+# Upstream SHA-256: 2066f884b5617449e35c1d9579f79bf56a13de81373dc29c22e5c63b1a7778d5
 #   (computed on the upstream YAML body before this header was prepended)
 openapi: 3.1.0
 x-stoplight:
@@ -9,7 +9,6 @@ x-stoplight:
 info:
   title: Money Forward Invoice API
   version: 3.6.0
-  summary: Money Forward Invoice API
   description: |-
     ### マネーフォワード クラウド請求書APIについて
     https://biz.moneyforward.com/support/invoice/guide/api-guide/a03.html
@@ -39,11 +38,11 @@ paths:
                   $ref: '#/components/examples/IndividualOffice'
         '404':
           description: Not Found
-      operationId: get-office
+      operationId: getOffice
     put:
       summary: Update my office
       description: 事業者情報の更新
-      operationId: put-office
+      operationId: putOffice
       responses:
         '200':
           description: OK
@@ -69,7 +68,7 @@ paths:
     put:
       summary: Update registration code of my office
       description: 適格請求書発行事業者番号の作成・更新
-      operationId: put-office-registration-code
+      operationId: putOfficeRegistrationCode
       responses:
         '200':
           description: OK
@@ -108,7 +107,7 @@ paths:
     delete:
       summary: Delete registration code of my office
       description: 適格請求書発行事業者番号の削除
-      operationId: delete-office-registration_code
+      operationId: deleteOfficeRegistrationCode
       responses:
         '204':
           description: OK
@@ -174,7 +173,7 @@ paths:
                       total_pages: 3
                       per_page: 1
                       current_page: 3
-      operationId: get-partners
+      operationId: getPartners
       parameters:
         - schema:
             type: string
@@ -217,7 +216,7 @@ paths:
     post:
       summary: Create new partner
       description: 取引先の作成
-      operationId: post-partners
+      operationId: postPartners
       responses:
         '201':
           description: Created
@@ -263,11 +262,11 @@ paths:
                   $ref: '#/components/examples/PartnerWithoutDepartment'
         '404':
           description: Not Found
-      operationId: get-partners-id
+      operationId: getPartnersId
     put:
       summary: Update a partner
       description: 取引先の更新
-      operationId: put-partners-id
+      operationId: putPartnersId
       responses:
         '200':
           description: OK
@@ -290,7 +289,7 @@ paths:
     delete:
       summary: Delete a partner
       description: 取引先の削除
-      operationId: delete-partners-id
+      operationId: deletePartnersId
       responses:
         '204':
           description: No Content
@@ -357,11 +356,11 @@ paths:
                       current_page: 1
         '404':
           description: 'A partner is not found '
-      operationId: get-partners-id-partner-departments
+      operationId: getPartnersIdPartnerDepartments
     post:
       summary: Create new department
       description: 取引先部署の作成
-      operationId: post-partners-id-departments
+      operationId: postPartnersIdDepartments
       responses:
         '201':
           description: Created
@@ -414,11 +413,11 @@ paths:
           description: |-
             Partner is not found
             Department is not found
-      operationId: get-partners-partner_id-departments-id
+      operationId: getPartnersPartnerIdDepartmentsId
     put:
       summary: Update a department
       description: 取引先部署の更新
-      operationId: put-partners-partner_id-departments-id
+      operationId: putPartnersPartnerIdDepartmentsId
       responses:
         '200':
           description: OK
@@ -443,7 +442,7 @@ paths:
     delete:
       summary: Delete a department
       description: 取引先部署の削除
-      operationId: delete-partners-partner_id-departments-id
+      operationId: deletePartnersPartnerIdDepartmentsId
       responses:
         '204':
           description: No Content
@@ -517,7 +516,7 @@ paths:
                       total_pages: 1
                       per_page: 1
                       current_page: 1
-      operationId: get-items
+      operationId: getItems
       parameters:
         - schema:
             type: string
@@ -542,7 +541,7 @@ paths:
     post:
       summary: Create new item
       description: 品目の作成
-      operationId: post-items
+      operationId: postItems
       responses:
         '201':
           description: Created
@@ -590,11 +589,11 @@ paths:
                   $ref: '#/components/examples/IvItemWithIsDeductWithHoldingTax'
         '404':
           description: Not Found
-      operationId: get-items-id
+      operationId: getItemsId
     put:
       summary: Update an item
       description: 品目の更新
-      operationId: put-items-id
+      operationId: putItemsId
       responses:
         '200':
           description: OK
@@ -619,7 +618,7 @@ paths:
     delete:
       summary: Delete an item
       description: 品目の削除
-      operationId: delete-items-id
+      operationId: deleteItemsId
       responses:
         '204':
           description: No Content
@@ -653,7 +652,7 @@ paths:
                 required:
                   - data
                   - pagination
-      operationId: get-billings
+      operationId: getBillings
       parameters:
         - schema:
             type: integer
@@ -730,7 +729,7 @@ paths:
     post:
       summary: Create new invoice template billing
       description: インボイス制度に対応した形式の請求書の作成
-      operationId: post-invoice-template-billings
+      operationId: postInvoiceTemplateBillings
       responses:
         '201':
           description: Created
@@ -773,11 +772,11 @@ paths:
                 $ref: '#/components/schemas/Billing'
         '404':
           description: Not Found
-      operationId: get-billings-id
+      operationId: getBillingsId
     put:
       summary: Update a billing
       description: 請求書の更新
-      operationId: put-billings-id
+      operationId: putBillingsId
       responses:
         '200':
           description: OK
@@ -785,6 +784,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Billing'
+        '422':
+          description: |-
+            Unprocessable Entity.
+            The billing cannot be edited while its email is scheduled or being sent. Cancel the reservation first if it is scheduled.
       requestBody:
         $ref: '#/components/requestBodies/BillingUpdateRequest'
       tags:
@@ -795,10 +798,15 @@ paths:
     delete:
       summary: Delete a billing
       description: 請求書の削除
-      operationId: delete-billings-id
+      operationId: deleteBillingsId
       responses:
         '204':
           description: No Content
+        '422':
+          description: |-
+            Unprocessable Entity.
+            The billing cannot be deleted while its email is being sent. The billing and its reservation remain unchanged.
+            Locked billings and billings with a posting request cannot be deleted either.
       tags:
         - Billing
       security:
@@ -835,11 +843,11 @@ paths:
                   - pagination
         '404':
           description: A billing is not found
-      operationId: get-billings-id-items
+      operationId: getBillingsIdItems
     post:
       summary: Attach a BillingItem into a billing
       description: 請求書に品目を追加
-      operationId: post-billings-id-items
+      operationId: postBillingsIdItems
       responses:
         '201':
           description: Created
@@ -847,6 +855,10 @@ paths:
           description: Bad Request
         '404':
           description: A billing is not found
+        '422':
+          description: |-
+            Unprocessable Entity.
+            Items cannot be added to the billing while its email is scheduled or being sent. Cancel the reservation first if it is scheduled.
       requestBody:
         $ref: '#/components/requestBodies/BillingItemAttachRequest'
       tags:
@@ -882,11 +894,11 @@ paths:
           description: |-
             A billing is not found
             An item is not found
-      operationId: get-billings-billing_id-items-id
+      operationId: getBillingsBillingIdItemsId
     delete:
       summary: Detach a BillingItem from a billing
       description: 請求書に紐づく品目の削除
-      operationId: delete-billings-billing_id-items-id
+      operationId: deleteBillingsBillingIdItemsId
       responses:
         '204':
           description: No Content
@@ -894,6 +906,10 @@ paths:
           description: Bad Request
         '404':
           description: A billing is not found
+        '422':
+          description: |-
+            Unprocessable Entity.
+            Items cannot be removed from the billing while its email is scheduled or being sent. Cancel the reservation first if it is scheduled.
       tags:
         - Billing
       security:
@@ -909,7 +925,7 @@ paths:
     put:
       summary: Update payment status of a billing
       description: 請求書の入金ステータス変更
-      operationId: put-billings-billing_id-payment_status
+      operationId: putBillingsBillingIdPaymentStatus
       responses:
         '200':
           description: OK
@@ -938,7 +954,7 @@ paths:
     post:
       summary: Apply to post the billing
       description: 請求書の郵送依頼
-      operationId: post-billings-billing_id-posting
+      operationId: postBillingsBillingIdPosting
       responses:
         '201':
           description: Created
@@ -971,7 +987,7 @@ paths:
     delete:
       summary: Cancel to post the billing
       description: 請求書の郵送キャンセル
-      operationId: delete-billings-billing_id-posting
+      operationId: deleteBillingsBillingIdPosting
       responses:
         '204':
           description: No Content
@@ -1007,7 +1023,7 @@ paths:
                 required:
                   - data
                   - pagination
-      operationId: get-quotes
+      operationId: getQuotes
       parameters:
         - schema:
             type: integer
@@ -1082,7 +1098,7 @@ paths:
     post:
       summary: Create new quote
       description: 見積書の作成
-      operationId: post-quotes
+      operationId: postQuotes
       responses:
         '201':
           description: Created
@@ -1113,7 +1129,7 @@ paths:
         required: true
     get:
       summary: Get a quote
-      description: 見積書の作成
+      description: 見積書の取得
       tags:
         - Quote
       responses:
@@ -1128,11 +1144,11 @@ paths:
                 $ref: '#/components/schemas/Quote'
         '404':
           description: Not Found
-      operationId: get-quotes-quote_id
+      operationId: getQuotesQuoteId
     put:
       summary: Update a quote
       description: 見積書の更新
-      operationId: put-quotes-quote_id
+      operationId: putQuotesQuoteId
       responses:
         '200':
           description: OK
@@ -1144,6 +1160,10 @@ paths:
           description: Bad Request
         '404':
           description: Not Found
+        '422':
+          description: |-
+            Unprocessable Entity.
+            The quote cannot be edited while its email is scheduled or being sent. Cancel the reservation first if it is scheduled.
       requestBody:
         $ref: '#/components/requestBodies/QuoteUpdateRequest'
       tags:
@@ -1154,7 +1174,7 @@ paths:
     delete:
       summary: Delete a quote
       description: 見積書の削除
-      operationId: delete-quotes-quote_id
+      operationId: deleteQuotesQuoteId
       responses:
         '204':
           description: No Content
@@ -1162,6 +1182,11 @@ paths:
           description: Bad Request
         '404':
           description: Not Found
+        '422':
+          description: |-
+            Unprocessable Entity.
+            The quote cannot be deleted while its email is being sent. The quote and its reservation remain unchanged.
+            Locked quotes and quotes with a posting request cannot be deleted either.
       tags:
         - Quote
       security:
@@ -1198,11 +1223,11 @@ paths:
                   - pagination
         '404':
           description: A quote is not found
-      operationId: get-quotes-id-items
+      operationId: getQuotesIdItems
     post:
       summary: Attach an item into a quote
       description: 見積書に品目を追加
-      operationId: post-quotes-quote_id-items
+      operationId: postQuotesQuoteIdItems
       responses:
         '201':
           description: Created
@@ -1210,6 +1235,10 @@ paths:
           description: Bad Request
         '404':
           description: A quote is not found
+        '422':
+          description: |-
+            Unprocessable Entity.
+            Items cannot be added to the quote while its email is scheduled or being sent. Cancel the reservation first if it is scheduled.
       requestBody:
         $ref: '#/components/requestBodies/QuoteItemAttachRequest'
       tags:
@@ -1247,11 +1276,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Item'
-      operationId: get-quotes-quote_id-items-id
+      operationId: getQuotesQuoteIdItemsId
     delete:
       summary: Detach the item from a quote
       description: 見積書に紐づく品目を削除
-      operationId: delete-quotes-quote_id-items-id
+      operationId: deleteQuotesQuoteIdItemsId
       responses:
         '204':
           description: No Content
@@ -1259,6 +1288,10 @@ paths:
           description: Bad Request
         '404':
           description: A quote is not found
+        '422':
+          description: |-
+            Unprocessable Entity.
+            Items cannot be removed from the quote while its email is scheduled or being sent. Cancel the reservation first if it is scheduled.
       tags:
         - Quote
       security:
@@ -1274,7 +1307,7 @@ paths:
     post:
       summary: Apply to post the quote
       description: 見積書の郵送依頼
-      operationId: post-quotes-quote_id-posting
+      operationId: postQuotesQuoteIdPosting
       responses:
         '201':
           description: Created
@@ -1307,7 +1340,7 @@ paths:
     delete:
       summary: Cancel to post the quote
       description: 見積書の郵送キャンセル
-      operationId: delete-quotes-quote_id-posting
+      operationId: deleteQuotesQuoteIdPosting
       responses:
         '204':
           description: No Content
@@ -1330,7 +1363,7 @@ paths:
     put:
       summary: Update order status of the quote
       description: 見積書のステータス更新
-      operationId: put-quote-quote_id-order_status
+      operationId: putQuoteQuoteIdOrderStatus
       responses:
         '200':
           description: OK
@@ -1374,7 +1407,7 @@ paths:
     post:
       summary: Convert the quote to billing
       description: 見積書を請求書に変換
-      operationId: post-quotes-quote_id-convert_to_billing
+      operationId: postQuotesQuoteIdConvertToBilling
       responses:
         '201':
           description: Created
@@ -1432,7 +1465,7 @@ paths:
                       total_pages: 3
                       per_page: 1
                       current_page: 1
-      operationId: get-sent_histories
+      operationId: getSentHistories
       parameters:
         - schema:
             type: integer
@@ -2219,7 +2252,7 @@ components:
                       pattern: '^\d{3}-?\d{4}$'
                     tel:
                       type: string
-                      pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*+\z/'
+                      pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*\z/'
                       minLength: 7
                       maxLength: 30
                     prefecture:
@@ -2393,14 +2426,14 @@ components:
                 maxLength: 35
               tel:
                 type: string
-                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*+\z/'
+                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*\z/'
                 minLength: 7
                 maxLength: 30
               fax:
                 type: string
                 minLength: 7
                 maxLength: 30
-                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*+\z/'
+                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*\z/'
           examples: {}
       description: Request body for updating a Office
     DepartmentCreateRequest:
@@ -2417,7 +2450,7 @@ components:
                 pattern: '^\d{3}-?\d{4}$'
               tel:
                 type: string
-                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*+\z/'
+                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*\z/'
                 minLength: 7
                 maxLength: 30
               prefecture:
@@ -2464,7 +2497,7 @@ components:
                 pattern: '^\d{3}-?\d{4}$'
               tel:
                 type: string
-                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*+\z/'
+                pattern: '/\A(\+|＋)?[0-9０-９\-|－|ー|−]+\s*\z/'
                 minLength: 7
                 maxLength: 30
               prefecture:
@@ -2519,12 +2552,12 @@ components:
                 maxLength: 20
               price:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               quantity:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               is_deduct_withholding_tax:
                 type: boolean
                 description: |
@@ -2579,12 +2612,12 @@ components:
                 maxLength: 20
               price:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               quantity:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               is_deduct_withholding_tax:
                 type: boolean
                 description: |
@@ -2777,12 +2810,12 @@ components:
                       maxLength: 20
                     price:
                       type: number
-                      minimum: '-10_000_000_000'
-                      maximum: '10_000_000_000'
+                      minimum: -10000000000
+                      maximum: 10000000000
                     quantity:
                       type: number
-                      minimum: '-10_000_000_000'
-                      maximum: '10_000_000_000'
+                      minimum: -10000000000
+                      maximum: 10000000000
                     is_deduct_withholding_tax:
                       type: boolean
                       description: |
@@ -2905,12 +2938,12 @@ components:
                       maxLength: 20
                     price:
                       type: number
-                      minimum: '-10_000_000_000'
-                      maximum: '10_000_000_000'
+                      minimum: -10000000000
+                      maximum: 10000000000
                     quantity:
                       type: number
-                      minimum: '-10_000_000_000'
-                      maximum: '10_000_000_000'
+                      minimum: -10000000000
+                      maximum: 10000000000
                     is_deduct_withholding_tax:
                       type: boolean
                       description: |
@@ -3014,12 +3047,12 @@ components:
                 maxLength: 20
               price:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               quantity:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               is_deduct_withholding_tax:
                 type: boolean
                 description: |
@@ -3064,12 +3097,12 @@ components:
                 maxLength: 20
               price:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               quantity:
                 type: number
-                minimum: '-10_000_000_000'
-                maximum: '10_000_000_000'
+                minimum: -10000000000
+                maximum: 10000000000
               is_deduct_withholding_tax:
                 type: boolean
                 description: |

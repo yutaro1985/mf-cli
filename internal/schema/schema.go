@@ -18,8 +18,9 @@ var htmlTagRegex = regexp.MustCompile(`<[^>]*>`)
 // without state leaking between them. Use NewAccounting or NewInvoice to
 // pick the API; New is preserved as an alias for the accounting variant.
 type Schema struct {
-	spec    map[string]any
-	pathMap map[string][]string
+	spec           map[string]any
+	pathMap        map[string][]string
+	operationNames map[string]string
 }
 
 // ResourceInfo describes a CLI resource and its available API operations.
@@ -62,7 +63,14 @@ var accountingResourcePathMap = map[string][]string{
 	"connected-accounts": {"/api/v3/connected_accounts"},
 	"trade-partners":     {"/api/v3/trade_partners"},
 	"vouchers":           {"/api/v3/vouchers"},
-	"transactions":       {"/api/v3/transactions"},
+	"accessible-offices": {"/api/v3/accessible_offices"},
+	"term-settings":      {"/api/v3/term_settings"},
+	"journal-rules":      {"/api/v3/journal_rules"},
+	"transactions": {
+		"/api/v3/transactions",
+		"/api/v3/transactions/journalize",
+		"/api/v3/transactions/statuses",
+	},
 	"reports": {
 		"/api/v3/reports/trial_balance_bs",
 		"/api/v3/reports/trial_balance_pl",
@@ -83,7 +91,25 @@ var invoiceResourcePathMap = map[string][]string{
 		"/billings",
 		"/billings/{billing_id}",
 		"/invoice_template_billings",
+		"/billings/{billing_id}/items",
+		"/billings/{billing_id}/items/{item_id}",
+		"/billings/{billing_id}/payment_status",
+		"/billings/{billing_id}/posting",
 	},
+	"invoice-office": {
+		"/office",
+		"/office/registration_code",
+	},
+	"invoice-quotes": {
+		"/quotes",
+		"/quotes/{quote_id}",
+		"/quotes/{quote_id}/items",
+		"/quotes/{quote_id}/items/{item_id}",
+		"/quotes/{quote_id}/posting",
+		"/quotes/{quote_id}/order_status",
+		"/quotes/{quote_id}/convert_to_billing",
+	},
+	"invoice-sent-histories": {"/sent_histories"},
 	"invoice-partners": {
 		"/partners",
 		"/partners/{partner_id}",
@@ -96,6 +122,31 @@ var invoiceResourcePathMap = map[string][]string{
 		"/items",
 		"/items/{item_id}",
 	},
+}
+
+// Invoice 3.6.0 changed operationId without a version bump. Preserve the
+// JSON names already exposed by describe before the December 2026 refresh.
+var invoiceOperationNames = map[string]string{
+	"getPartners":                          "get-partners",
+	"postPartners":                         "post-partners",
+	"getPartnersId":                        "get-partners-id",
+	"putPartnersId":                        "put-partners-id",
+	"deletePartnersId":                     "delete-partners-id",
+	"getPartnersIdPartnerDepartments":      "get-partners-id-partner-departments",
+	"postPartnersIdDepartments":            "post-partners-id-departments",
+	"getPartnersPartnerIdDepartmentsId":    "get-partners-partner_id-departments-id",
+	"putPartnersPartnerIdDepartmentsId":    "put-partners-partner_id-departments-id",
+	"deletePartnersPartnerIdDepartmentsId": "delete-partners-partner_id-departments-id",
+	"getItems":                             "get-items",
+	"postItems":                            "post-items",
+	"getItemsId":                           "get-items-id",
+	"putItemsId":                           "put-items-id",
+	"deleteItemsId":                        "delete-items-id",
+	"getBillings":                          "get-billings",
+	"postInvoiceTemplateBillings":          "post-invoice-template-billings",
+	"getBillingsId":                        "get-billings-id",
+	"putBillingsId":                        "put-billings-id",
+	"deleteBillingsId":                     "delete-billings-id",
 }
 
 // New parses an OpenAPI spec and returns a Schema bound to the
@@ -112,7 +163,12 @@ func NewAccounting(specData []byte) (*Schema, error) {
 
 // NewInvoice parses the invoice OpenAPI spec.
 func NewInvoice(specData []byte) (*Schema, error) {
-	return newSchema(specData, invoiceResourcePathMap)
+	s, err := newSchema(specData, invoiceResourcePathMap)
+	if err != nil {
+		return nil, err
+	}
+	s.operationNames = invoiceOperationNames
+	return s, nil
 }
 
 func newSchema(specData []byte, pathMap map[string][]string) (*Schema, error) {
@@ -171,6 +227,9 @@ func (s *Schema) Describe(resource string) (*ResourceInfo, error) {
 				Name:   getString(opData, "operationId"),
 				Method: strings.ToUpper(method),
 				Path:   apiPath,
+			}
+			if name, ok := s.operationNames[op.Name]; ok {
+				op.Name = name
 			}
 			op.Summary = getString(opData, "summary")
 			op.Description = cleanDescription(getString(opData, "description"))

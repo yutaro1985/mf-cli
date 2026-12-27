@@ -16,6 +16,9 @@
   "items": [
     {
       "id": "bi-1",
+      "code": "C-001",
+      "created_at": "2024-04-01T09:00:00+09:00",
+      "updated_at": "2024-04-01T09:00:00+09:00",
       "name": "Consulting",
       "price": "10000",
       "quantity": "1",

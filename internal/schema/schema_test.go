@@ -748,7 +748,10 @@ func TestNewInvoice_ListsInvoiceResources(t *testing.T) {
 		t.Fatalf("NewInvoice() error: %v", err)
 	}
 	got := s.ListResources()
-	want := []string{"invoice-departments", "invoice-items", "invoice-partners", "invoices"}
+	want := []string{
+		"invoice-departments", "invoice-items", "invoice-office", "invoice-partners",
+		"invoice-quotes", "invoice-sent-histories", "invoices",
+	}
 	if len(got) != len(want) {
 		t.Fatalf("ListResources() = %v, want %v", got, want)
 	}
