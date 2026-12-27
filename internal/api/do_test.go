@@ -2033,6 +2033,7 @@ func TestDo_ReadOnlyLegacyToken(t *testing.T) {
 
 func TestDo_RedactsSplitCredentials(t *testing.T) {
 	const structured = "application/json"
+	quoted := base64.StdEncoding.EncodeToString([]byte(`"Bearer new+token/="`))
 	for _, tc := range []struct {
 		name, media, body string
 		safe              bool
@@ -2052,6 +2053,10 @@ func TestDo_RedactsSplitCredentials(t *testing.T) {
 		{"span", structured, "ref<span>resh</span>&amp;value", false},
 		{"base64", structured, base64.StdEncoding.EncodeToString([]byte("Bearer new+token/=")), false},
 		{"base64url", structured, base64.RawURLEncoding.EncodeToString([]byte("old-token")), false},
+		{"quoted", structured, quoted, false},
+		{"prefixed", structured, "trace=" + base64.RawURLEncoding.EncodeToString([]byte("???id: old-token!")), false},
+		{"nested", structured, base64.StdEncoding.EncodeToString([]byte("payload=" + quoted)), false},
+		{"escaped in base64", structured, base64.RawStdEncoding.EncodeToString([]byte("value=refresh%26value")), false},
 		{"inequality", "text/plain", "a < b", true},
 		{"quota", "text/plain", "[quota] limit reached", true},
 	} {
