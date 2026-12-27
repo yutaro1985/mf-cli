@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/beatinaniwa/mf-cli/internal/model"
 )
@@ -85,7 +86,7 @@ func (secrets responseSecrets) rateLimitOperation(retryAfter string) string {
 	} else {
 		return limited
 	}
-	if secrets.contains(retryAfter, value) {
+	if containsSecret(retryAfter, secrets) || containsSecret(value, secrets) {
 		return limited
 	}
 	return limited + ", retry after " + value + unit
@@ -123,9 +124,21 @@ func decodeJSONEscapes(in string) string {
 	})
 }
 
-func (secrets responseSecrets) contains(values ...string) bool {
+// Share the work limit across all fields, including failed and duplicate decodes.
+type secretScan struct {
+	secrets  responseSecrets
+	attempts int
+	bytes    int
+}
+
+const (
+	maxBase64Attempts = 1024
+	maxScanBytes      = 256 << 10
+)
+
+func (scan *secretScan) contains(values ...string) bool {
 	for _, value := range values {
-		if containsSecret(value, secrets) {
+		if scan.containsValue(value) {
 			return true
 		}
 	}
@@ -136,39 +149,76 @@ func base64Separator(r rune) bool {
 	if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
 		return false
 	}
-	return !strings.ContainsRune("+/-_", r)
+	return !strings.ContainsRune("+/-_\r\n", r)
 }
 
-func addBase64Candidates(text string, minLen int, add func(string) bool) bool {
+func (scan *secretScan) addBase64Candidates(text string, minLen int, add func(string) bool) bool {
 	decode := func(part string) bool {
-		if len(part) < minLen || len(part)%4 == 1 {
+		if len(part) < minLen {
 			return true
 		}
+		if scan.attempts >= maxBase64Attempts || len(part) > maxScanBytes-scan.bytes {
+			return false
+		}
+		scan.attempts++
+		scan.bytes += len(part)
 		encoding := base64.RawStdEncoding
 		if strings.ContainsAny(part, "-_") {
 			encoding = base64.RawURLEncoding
 		}
 		decoded, err := encoding.DecodeString(part)
-		return err != nil || add(string(decoded))
-	}
-	for part := range strings.FieldsFuncSeq(text, base64Separator) {
-		if !decode(part) {
-			return false
+		if err != nil {
+			return true
 		}
-		// A slash can be a Base64 digit or a URL path separator.
-		if strings.Contains(part, "/") {
-			for segment := range strings.SplitSeq(part, "/") {
-				if !decode(segment) {
+		// Ordinary words can decode to arbitrary bytes. Do not expand binary noise.
+		if !utf8.Valid(decoded) {
+			for _, secret := range scan.secrets {
+				if len(secret) >= 4 && bytes.Contains(decoded, []byte(secret)) {
 					return false
 				}
 			}
+			return true
+		}
+		return add(string(decoded))
+	}
+	for part := range strings.FieldsFuncSeq(text, base64Separator) {
+		// A slash can delimit a path or be part of the encoded data.
+		for line := range strings.FieldsSeq(part) {
+			for line != "" {
+				if !decode(line) {
+					return false
+				}
+				segment, rest, found := strings.Cut(line, "/")
+				if found && !decode(segment) {
+					return false
+				}
+				line = rest
+			}
+		}
+		// DecodeString ignores CR and LF. A folded value may follow a line of prose.
+		part = strings.Trim(part, "\r\n")
+		for {
+			i := strings.IndexAny(part, "\r\n")
+			if i < 0 {
+				break
+			}
+			if !decode(part) {
+				return false
+			}
+			part = strings.TrimLeft(part[i+1:], "\r\n")
 		}
 	}
 	return true
 }
 
 func containsSecret(s string, secrets []string) bool {
+	scan := secretScan{secrets: secrets}
+	return scan.containsValue(s)
+}
+
+func (scan *secretScan) containsValue(s string) bool {
 	const maxDepth, maxCandidates = 5, 256
+	secrets := scan.secrets
 	if len(secrets) == 0 {
 		return false
 	}
@@ -191,6 +241,10 @@ func containsSecret(s string, secrets []string) bool {
 	seen := map[variant]bool{start: true}
 	for i := 0; i < len(queue); i++ {
 		cur := queue[i]
+		if len(cur.value) > maxScanBytes-scan.bytes {
+			return true
+		}
+		scan.bytes += len(cur.value)
 		visible := strings.Map(func(r rune) rune {
 			switch r {
 			case '\u115f', '\u1160', '\u2800', '\u3164', '\uffa0': // Hangul fillers and braille blank
@@ -242,8 +296,16 @@ func containsSecret(s string, secrets []string) bool {
 		if strings.Contains(v, "&") && !add(html.UnescapeString(v)) {
 			return true
 		}
-		if strings.Contains(v, "%") && !add(permissivePercentDecode(v)) {
-			return true
+		if strings.Contains(v, "%") {
+			// Preserve path boundaries before %2F becomes a Base64 digit.
+			for segment := range strings.SplitSeq(v, "/") {
+				if strings.Contains(segment, "%") && !add(permissivePercentDecode(segment)) {
+					return true
+				}
+			}
+			if strings.Contains(v, "/") && !add(permissivePercentDecode(v)) {
+				return true
+			}
 		}
 		if strings.Contains(v, "+") && !add(permissivePercentDecode(strings.ReplaceAll(v, "+", " "))) {
 			return true
@@ -251,14 +313,8 @@ func containsSecret(s string, secrets []string) bool {
 		if strings.Contains(v, `\`) && !add(decodeJSONEscapes(v)) {
 			return true
 		}
-		if !addBase64Candidates(v, minBase64Len, add) {
+		if !scan.addBase64Candidates(v, minBase64Len, add) {
 			return true
-		}
-		if strings.ContainsAny(v, "\r\n") {
-			unfolded := strings.ReplaceAll(strings.ReplaceAll(v, "\r", ""), "\n", "")
-			if !addBase64Candidates(unfolded, minBase64Len, add) {
-				return true
-			}
 		}
 		v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "\ufeff"))
 		if v == "" || !strings.ContainsAny(v[:1], `[{"`) || !json.Valid([]byte(v)) {
@@ -281,6 +337,7 @@ func containsSecret(s string, secrets []string) bool {
 }
 
 func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *APIError {
+	scan := secretScan{secrets: secrets}
 	body = bytes.TrimPrefix(body, []byte("\ufeff"))
 	apiErr := &APIError{
 		StatusCode: statusCode,
@@ -290,7 +347,7 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 	if err := json.Unmarshal(body, &errResp); err == nil && len(errResp.Errors) > 0 {
 		apiErr.Errors = errResp.Errors
 		for _, detail := range apiErr.Errors {
-			if secrets.contains(detail.Code, detail.Message) {
+			if scan.contains(detail.Code, detail.Message) {
 				return secrets.redactedError(apiErr)
 			}
 		}
@@ -304,13 +361,13 @@ func parseErrorResponse(statusCode int, body []byte, secrets responseSecrets) *A
 		ErrorURI         string `json:"error_uri"`
 	}
 	if err := json.Unmarshal(body, &oauth); err != nil || (oauth.Error == "" && oauth.ErrorDescription == "") {
-		if markup.Match(body) || secrets.contains(apiErr.RawResponse) {
+		if markup.Match(body) || scan.contains(apiErr.RawResponse) {
 			return secrets.redactedError(apiErr)
 		}
 		return apiErr
 	}
 	apiErr.Errors = []model.ErrorDetail{{Code: oauth.Error}}
-	if secrets.contains(apiErr.RawResponse, oauth.Error, oauth.ErrorDescription, oauth.ErrorURI) {
+	if scan.contains(apiErr.RawResponse, oauth.Error, oauth.ErrorDescription, oauth.ErrorURI) {
 		return secrets.redactedError(apiErr)
 	}
 	// The CLI also checks raw responses for scope codes. Never infer one from prose.
@@ -342,7 +399,7 @@ func (secrets responseSecrets) redactedError(apiErr *APIError) *APIError {
 		default:
 			continue
 		}
-		if !secrets.contains(detail.Code) {
+		if !containsSecret(detail.Code, secrets) {
 			safe.Errors = []model.ErrorDetail{{Code: detail.Code}}
 			return safe
 		}
