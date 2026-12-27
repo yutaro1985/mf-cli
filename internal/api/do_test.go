@@ -858,17 +858,24 @@ func TestDo_IgnoresInheritedRefreshURL(t *testing.T) {
 }
 
 func TestDo_RefreshSaveFailure(t *testing.T) {
+	const scope = "invalid_scope"
+	const missing = "no_authentication_information"
 	for _, tc := range []struct {
-		name     string
-		requests int32
+		name                            string
+		requests                        int32
+		code, access, refresh, wantCode string
 	}{
-		{"401", 1},
-		{"expiry", 0},
+		{"401", 1, "", "private-fresh", "private-rotated", ""},
+		{"refresh collision", 1, scope, "private-fresh", scope, ""},
+		{"access collision", 1, scope, scope, "private-rotated", ""},
+		{"safe scope", 1, scope, "private-fresh", "private-rotated", scope},
+		{"safe reason", 1, missing, "private-fresh", "private-rotated", missing},
+		{"expiry", 0, "", "private-fresh", "private-rotated", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{ConfigDir: t.TempDir(), ClientID: "test"}
-			token := &auth.Token{AccessToken: "old", RefreshToken: "original"}
-			if tc.name == "401" {
+			token := &auth.Token{AccessToken: "private-old", RefreshToken: "private-original"}
+			if tc.requests == 1 {
 				token.Expiry = time.Now().Add(time.Hour)
 			}
 			if err := auth.SaveToken(cfg, token); err != nil {
@@ -884,6 +891,9 @@ func TestDo_RefreshSaveFailure(t *testing.T) {
 				if r.URL.Path != "/token" {
 					requests.Add(1)
 					w.WriteHeader(http.StatusUnauthorized)
+					if tc.code != "" {
+						fmt.Fprintf(w, `{"errors":[{"code":%q,"message":"private-message"}]}`, tc.code)
+					}
 					return
 				}
 				refreshes.Add(1)
@@ -894,16 +904,30 @@ func TestDo_RefreshSaveFailure(t *testing.T) {
 				} else if err := os.Remove(tmp[0]); err != nil {
 					t.Error(err)
 				}
-				fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+				fmt.Fprintf(w, `{"access_token":%q,"refresh_token":%q,"expires_in":3600}`, tc.access, tc.refresh)
 			}))
 			defer srv.Close()
 			defer auth.OverrideTokenURL(srv.URL + "/token")()
 			cfg.BaseURL = srv.URL
-			_, err = NewClient(cfg, false).Post(t.Context(), "/resource", nil)
-			if tc.name == "401" {
+			err = checkPrivateError(t, func() error {
+				_, err := NewClient(cfg, true).Post(t.Context(), "/resource", nil)
+				var e *APIError
+				if errors.As(err, &e) {
+					output.PrintError(os.Stderr, e.Error(), e.StatusCode, e.Operation, e.Errors, e.RawResponse)
+				}
+				return err
+			}, tc.access, tc.refresh)
+			if tc.requests == 1 {
 				var e *APIError
 				if !errors.As(err, &e) || e.StatusCode != 401 {
-					t.Error("expected original 401 after save failure")
+					t.Fatal("expected original 401 after save failure")
+				}
+				var want []model.ErrorDetail
+				if tc.wantCode != "" {
+					want = []model.ErrorDetail{{Code: tc.wantCode}}
+				}
+				if !slices.Equal(e.Errors, want) || e.RawResponse != "" || e.Operation != "" {
+					t.Error("unexpected details after save failure")
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("expected save failure, got %v", err)
