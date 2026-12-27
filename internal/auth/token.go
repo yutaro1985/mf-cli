@@ -212,6 +212,9 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, fmt.Errorf("token refresh request failed")
 	}
 	defer resp.Body.Close()
@@ -223,6 +226,9 @@ func RefreshAccessToken(ctx context.Context, cfg *config.Config, token *Token) (
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
 		}
 		return nil, fmt.Errorf("reading refresh response failed")
 	}
