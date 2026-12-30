@@ -30,10 +30,28 @@ func TestEmbeddedSpec_InvoiceOperationNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ resource, path, name string }{
-		{"invoices", "/billings", "get-billings"},
-		{"invoice-departments", "/partners/{partner_id}/departments/{department_id}", "get-partners-partner_id-departments-id"},
-		{"invoice-quotes", "/quotes", "getQuotes"},
+	for _, tc := range []struct{ resource, method, path, name string }{
+		{"invoices", "GET", "/billings", "get-billings"},
+		{"invoices", "POST", "/invoice_template_billings", "post-invoice-template-billings"},
+		{"invoices", "GET", "/billings/{billing_id}", "get-billings-id"},
+		{"invoices", "PUT", "/billings/{billing_id}", "put-billings-id"},
+		{"invoices", "DELETE", "/billings/{billing_id}", "delete-billings-id"},
+		{"invoice-items", "GET", "/items", "get-items"},
+		{"invoice-items", "POST", "/items", "post-items"},
+		{"invoice-items", "GET", "/items/{item_id}", "get-items-id"},
+		{"invoice-items", "PUT", "/items/{item_id}", "put-items-id"},
+		{"invoice-items", "DELETE", "/items/{item_id}", "delete-items-id"},
+		{"invoice-partners", "GET", "/partners", "get-partners"},
+		{"invoice-partners", "POST", "/partners", "post-partners"},
+		{"invoice-partners", "GET", "/partners/{partner_id}", "get-partners-id"},
+		{"invoice-partners", "PUT", "/partners/{partner_id}", "put-partners-id"},
+		{"invoice-partners", "DELETE", "/partners/{partner_id}", "delete-partners-id"},
+		{"invoice-departments", "GET", "/partners/{partner_id}/departments", "get-partners-id-partner-departments"},
+		{"invoice-departments", "POST", "/partners/{partner_id}/departments", "post-partners-id-departments"},
+		{"invoice-departments", "GET", "/partners/{partner_id}/departments/{department_id}", "get-partners-partner_id-departments-id"},
+		{"invoice-departments", "PUT", "/partners/{partner_id}/departments/{department_id}", "put-partners-partner_id-departments-id"},
+		{"invoice-departments", "DELETE", "/partners/{partner_id}/departments/{department_id}", "delete-partners-partner_id-departments-id"},
+		{"invoice-quotes", "GET", "/quotes", "getQuotes"},
 	} {
 		info, err := s.Describe(tc.resource)
 		if err != nil {
@@ -41,12 +59,12 @@ func TestEmbeddedSpec_InvoiceOperationNames(t *testing.T) {
 		}
 		var got string
 		for _, op := range info.Operations {
-			if op.Method == "GET" && op.Path == tc.path {
+			if op.Method == tc.method && op.Path == tc.path {
 				got = op.Name
 			}
 		}
 		if got != tc.name {
-			t.Errorf("GET %s: name = %q, want %q", tc.path, got, tc.name)
+			t.Errorf("%s %s: name = %q, want %q", tc.method, tc.path, got, tc.name)
 		}
 	}
 }

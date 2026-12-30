@@ -6,9 +6,63 @@ import (
 	"testing"
 
 	"github.com/beatinaniwa/mf-cli/internal/schema"
+	"gopkg.in/yaml.v3"
 )
 
+func apiKeyPermission(t *testing.T, op yaml.Node) string {
+	t.Helper()
+	var operation struct {
+		Security []map[string][]string
+	}
+	if err := op.Decode(&operation); err != nil {
+		t.Fatal(err)
+	}
+	for _, security := range operation.Security {
+		if permissions, ok := security["ApiKey"]; ok {
+			if len(permissions) == 0 {
+				return "チェックなし"
+			}
+			return strings.Join(permissions, "、")
+		}
+	}
+	return "-"
+}
+
 func TestAPICoverage_MatchesDescribeAndCommands(t *testing.T) {
+	// Cobra can find a runnable command even when it belongs to another operation.
+	commands := map[string]string{
+		"GET /api/v3/accounts":                                   "accounts",
+		"GET /api/v3/connected_accounts":                         "connected-accounts",
+		"GET /api/v3/offices":                                    "office",
+		"GET /api/v3/journals":                                   "journals list",
+		"POST /api/v3/journals":                                  "journals create",
+		"GET /api/v3/journals/{id}":                              "journals get",
+		"PUT /api/v3/journals/{id}":                              "journals update",
+		"DELETE /api/v3/journals/{id}":                           "journals delete",
+		"POST /api/v3/vouchers":                                  "vouchers create",
+		"DELETE /api/v3/vouchers":                                "vouchers delete",
+		"POST /api/v3/transactions":                              "transactions create",
+		"GET /api/v3/departments":                                "departments",
+		"GET /api/v3/taxes":                                      "taxes",
+		"GET /api/v3/sub_accounts":                               "sub-accounts",
+		"GET /api/v3/reports/trial_balance_bs":                   "reports trial-balance-bs",
+		"GET /api/v3/reports/trial_balance_pl":                   "reports trial-balance-pl",
+		"GET /api/v3/reports/transition_bs":                      "reports transition-bs",
+		"GET /api/v3/reports/transition_pl":                      "reports transition-pl",
+		"GET /api/v3/trade_partners":                             "trade-partners list",
+		"POST /api/v3/trade_partners":                            "trade-partners create",
+		"GET /partners":                                          "invoice-partners list",
+		"GET /partners/{partner_id}":                             "invoice-partners get",
+		"GET /partners/{partner_id}/departments":                 "invoice-departments list",
+		"GET /partners/{partner_id}/departments/{department_id}": "invoice-departments get",
+		"GET /items":                                             "invoice-items list",
+		"GET /items/{item_id}":                                   "invoice-items get",
+		"GET /billings":                                          "invoices list",
+		"POST /invoice_template_billings":                        "invoices create",
+		"GET /billings/{billing_id}":                             "invoices get",
+		"PUT /billings/{billing_id}":                             "invoices update",
+		"DELETE /billings/{billing_id}":                          "invoices delete",
+	}
 	table, err := os.ReadFile("../docs/api-coverage.md")
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +83,13 @@ func TestAPICoverage_MatchesDescribeAndCommands(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			type entry struct{ resource, scope string }
+			var doc struct {
+				Paths map[string]map[string]yaml.Node
+			}
+			if err := yaml.Unmarshal(data, &doc); err != nil {
+				t.Fatal(err)
+			}
+			type entry struct{ resource, scope, permission string }
 			missing := map[string]entry{}
 			for _, name := range s.ListResources() {
 				info, err := s.Describe(name)
@@ -37,7 +97,8 @@ func TestAPICoverage_MatchesDescribeAndCommands(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, op := range info.Operations {
-					missing[op.Method+" "+op.Path] = entry{name, op.RequiredScope}
+					node := doc.Paths[op.Path][strings.ToLower(op.Method)]
+					missing[op.Method+" "+op.Path] = entry{name, op.RequiredScope, apiKeyPermission(t, node)}
 				}
 			}
 
@@ -63,6 +124,16 @@ func TestAPICoverage_MatchesDescribeAndCommands(t *testing.T) {
 				delete(missing, key)
 				if resource != want.resource || scope != want.scope {
 					t.Errorf("%s: want %s, %s", key, want.resource, want.scope)
+				}
+				if cells[6] != want.permission {
+					t.Errorf("%s: API key permission = %q, want %q", key, cells[6], want.permission)
+				}
+				wantCommand := commands[key]
+				if wantCommand == "" {
+					wantCommand = "-"
+				}
+				if command != wantCommand {
+					t.Errorf("%s: command = %q, want %q", key, command, wantCommand)
 				}
 				switch status {
 				case "実装済み":
