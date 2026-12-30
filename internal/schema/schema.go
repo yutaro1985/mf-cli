@@ -449,10 +449,6 @@ func resolveRef(spec map[string]any, ref, expectedSection string) (map[string]an
 // HTTP method: read-suffixed scopes for GET, write-suffixed scopes
 // for everything else. Falling back to the first scope when no
 // suffix matches keeps the accounting describe output unchanged.
-//
-// Both specs use the same `array-of-objects` shape (key is "OAuth2"
-// for accounting, "AccessToken" for invoice); we iterate every key
-// without hard-coding the list.
 func extractScope(opData, spec map[string]any, method string) string {
 	if scope := scopeFromSecurityList(opData["security"], method); scope != "" {
 		return scope
@@ -478,7 +474,11 @@ func scopeFromSecurityList(raw any, method string) string {
 		if !ok {
 			continue
 		}
-		for _, scopesAny := range secMap {
+		for scheme, scopesAny := range secMap {
+			// The accounting spec lists user permissions under ApiKey.
+			if scheme == "ApiKey" {
+				continue
+			}
 			scopes, ok := scopesAny.([]any)
 			if !ok {
 				continue
