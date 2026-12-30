@@ -18,8 +18,9 @@ var htmlTagRegex = regexp.MustCompile(`<[^>]*>`)
 // without state leaking between them. Use NewAccounting or NewInvoice to
 // pick the API; New is preserved as an alias for the accounting variant.
 type Schema struct {
-	spec    map[string]any
-	pathMap map[string][]string
+	spec           map[string]any
+	pathMap        map[string][]string
+	operationNames map[string]string
 }
 
 // ResourceInfo describes a CLI resource and its available API operations.
@@ -37,6 +38,7 @@ type OperationInfo struct {
 	Description          string          `json:"description,omitempty"`
 	Parameters           []ParameterInfo `json:"parameters,omitempty"`
 	HasRequestBody       bool            `json:"has_request_body,omitempty"`
+	RequestBodyRequired  bool            `json:"-"`
 	RequestBodySchemaRef string          `json:"request_body_schema_ref,omitempty"`
 	RequiredScope        string          `json:"required_scope,omitempty"`
 }
@@ -62,7 +64,14 @@ var accountingResourcePathMap = map[string][]string{
 	"connected-accounts": {"/api/v3/connected_accounts"},
 	"trade-partners":     {"/api/v3/trade_partners"},
 	"vouchers":           {"/api/v3/vouchers"},
-	"transactions":       {"/api/v3/transactions"},
+	"accessible-offices": {"/api/v3/accessible_offices"},
+	"term-settings":      {"/api/v3/term_settings"},
+	"journal-rules":      {"/api/v3/journal_rules"},
+	"transactions": {
+		"/api/v3/transactions",
+		"/api/v3/transactions/journalize",
+		"/api/v3/transactions/statuses",
+	},
 	"reports": {
 		"/api/v3/reports/trial_balance_bs",
 		"/api/v3/reports/trial_balance_pl",
@@ -83,7 +92,25 @@ var invoiceResourcePathMap = map[string][]string{
 		"/billings",
 		"/billings/{billing_id}",
 		"/invoice_template_billings",
+		"/billings/{billing_id}/items",
+		"/billings/{billing_id}/items/{item_id}",
+		"/billings/{billing_id}/payment_status",
+		"/billings/{billing_id}/posting",
 	},
+	"invoice-office": {
+		"/office",
+		"/office/registration_code",
+	},
+	"invoice-quotes": {
+		"/quotes",
+		"/quotes/{quote_id}",
+		"/quotes/{quote_id}/items",
+		"/quotes/{quote_id}/items/{item_id}",
+		"/quotes/{quote_id}/posting",
+		"/quotes/{quote_id}/order_status",
+		"/quotes/{quote_id}/convert_to_billing",
+	},
+	"invoice-sent-histories": {"/sent_histories"},
 	"invoice-partners": {
 		"/partners",
 		"/partners/{partner_id}",
@@ -96,6 +123,31 @@ var invoiceResourcePathMap = map[string][]string{
 		"/items",
 		"/items/{item_id}",
 	},
+}
+
+// Invoice 3.6.0 changed operationId without a version bump. Preserve the
+// JSON names already exposed by describe before the December 2026 refresh.
+var invoiceOperationNames = map[string]string{
+	"getPartners":                          "get-partners",
+	"postPartners":                         "post-partners",
+	"getPartnersId":                        "get-partners-id",
+	"putPartnersId":                        "put-partners-id",
+	"deletePartnersId":                     "delete-partners-id",
+	"getPartnersIdPartnerDepartments":      "get-partners-id-partner-departments",
+	"postPartnersIdDepartments":            "post-partners-id-departments",
+	"getPartnersPartnerIdDepartmentsId":    "get-partners-partner_id-departments-id",
+	"putPartnersPartnerIdDepartmentsId":    "put-partners-partner_id-departments-id",
+	"deletePartnersPartnerIdDepartmentsId": "delete-partners-partner_id-departments-id",
+	"getItems":                             "get-items",
+	"postItems":                            "post-items",
+	"getItemsId":                           "get-items-id",
+	"putItemsId":                           "put-items-id",
+	"deleteItemsId":                        "delete-items-id",
+	"getBillings":                          "get-billings",
+	"postInvoiceTemplateBillings":          "post-invoice-template-billings",
+	"getBillingsId":                        "get-billings-id",
+	"putBillingsId":                        "put-billings-id",
+	"deleteBillingsId":                     "delete-billings-id",
 }
 
 // New parses an OpenAPI spec and returns a Schema bound to the
@@ -112,7 +164,12 @@ func NewAccounting(specData []byte) (*Schema, error) {
 
 // NewInvoice parses the invoice OpenAPI spec.
 func NewInvoice(specData []byte) (*Schema, error) {
-	return newSchema(specData, invoiceResourcePathMap)
+	s, err := newSchema(specData, invoiceResourcePathMap)
+	if err != nil {
+		return nil, err
+	}
+	s.operationNames = invoiceOperationNames
+	return s, nil
 }
 
 func newSchema(specData []byte, pathMap map[string][]string) (*Schema, error) {
@@ -172,11 +229,14 @@ func (s *Schema) Describe(resource string) (*ResourceInfo, error) {
 				Method: strings.ToUpper(method),
 				Path:   apiPath,
 			}
+			if name, ok := s.operationNames[op.Name]; ok {
+				op.Name = name
+			}
 			op.Summary = getString(opData, "summary")
 			op.Description = cleanDescription(getString(opData, "description"))
 			op.Parameters = mergeParameters(pathLevelParams, extractParameters(opData))
 			op.HasRequestBody = hasRequestBody(opData)
-			op.RequestBodySchemaRef = extractRequestBodySchemaRef(opData, s.spec)
+			op.RequestBodySchemaRef, op.RequestBodyRequired = requestBodyInfo(opData, s.spec)
 			op.RequiredScope = extractScope(opData, s.spec, op.Method)
 			info.Operations = append(info.Operations, op)
 		}
@@ -272,52 +332,19 @@ func hasRequestBody(opData map[string]any) bool {
 	return ok
 }
 
-// extractRequestBodySchemaRef returns a human-readable reference for the
-// request body schema, when one is declared. It performs only one level
-// of $ref resolution:
-//
-//  1. If `requestBody.$ref` points at `#/components/requestBodies/X`,
-//     dereference it once.
-//  2. Then read `content."application/json".schema.$ref` (or `.type`
-//     when no $ref) from that node.
-//
-// Returns the bare component name (e.g. "BillingNewTemplateCreateRequest")
-// for refs, or the schema type string when the body schema is inline.
-// Empty string means no request body or no JSON content was found.
-func extractRequestBodySchemaRef(opData, spec map[string]any) string {
-	rawBody, ok := opData["requestBody"]
-	if !ok {
-		return ""
-	}
-	bodyMap, ok := rawBody.(map[string]any)
-	if !ok {
-		return ""
-	}
-
-	// Resolve a top-level requestBody $ref one level. When the
-	// requestBody is referenced by name, prefer the component name
-	// itself for describe output unless the inner content explicitly
-	// points at a schema $ref (in which case that more specific name
-	// is more useful). This keeps the canonical body identifier
-	// (e.g. "BillingNewTemplateCreateRequest") visible even when the
-	// schema is inline as `type: object`.
-	if ref, ok := bodyMap["$ref"].(string); ok && ref != "" {
+// The request body's required flag defaults to false, independently of
+// any required properties in the JSON schema.
+func requestBodyInfo(opData, spec map[string]any) (string, bool) {
+	body, _ := opData["requestBody"].(map[string]any)
+	if ref := getString(body, "$ref"); ref != "" {
 		resolved, name := resolveRef(spec, ref, "requestBodies")
-		if resolved != nil {
-			if schemaRef := innerSchemaRefName(resolved); schemaRef != "" {
-				return schemaRef
-			}
+		// Keep the component name unless it references a more specific schema.
+		if schema := innerSchemaRefName(resolved); schema != "" {
+			name = schema
 		}
-		if name != "" {
-			return name
-		}
-		return ""
+		return name, getBool(resolved, "required")
 	}
-
-	if name := schemaRefFromContent(bodyMap); name != "" {
-		return name
-	}
-	return ""
+	return schemaRefFromContent(body), getBool(body, "required")
 }
 
 // schemaRefFromContent reads body.content."application/json".schema and
@@ -422,10 +449,6 @@ func resolveRef(spec map[string]any, ref, expectedSection string) (map[string]an
 // HTTP method: read-suffixed scopes for GET, write-suffixed scopes
 // for everything else. Falling back to the first scope when no
 // suffix matches keeps the accounting describe output unchanged.
-//
-// Both specs use the same `array-of-objects` shape (key is "OAuth2"
-// for accounting, "AccessToken" for invoice); we iterate every key
-// without hard-coding the list.
 func extractScope(opData, spec map[string]any, method string) string {
 	if scope := scopeFromSecurityList(opData["security"], method); scope != "" {
 		return scope
@@ -451,7 +474,11 @@ func scopeFromSecurityList(raw any, method string) string {
 		if !ok {
 			continue
 		}
-		for _, scopesAny := range secMap {
+		for scheme, scopesAny := range secMap {
+			// The accounting spec lists user permissions under ApiKey.
+			if scheme == "ApiKey" {
+				continue
+			}
 			scopes, ok := scopesAny.([]any)
 			if !ok {
 				continue

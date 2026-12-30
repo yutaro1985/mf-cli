@@ -2,6 +2,12 @@
   "data": [
     {
       "id": "dLyLiVH5XrNW9OdUw4aYHQ",
+      "pdf_url": "https://example.test/invoice.pdf",
+      "operator_id": "op-1",
+      "member_id": "mem-1",
+      "member_name": "Member",
+      "office_name": "My Office",
+      "office_detail": "Detail",
       "department_id": "qwc4iT7ZrywxipJCOqtZQg",
       "partner_id": "95PHKI9_FeSw3coTj673Cg",
       "partner_name": "Sample Corp",

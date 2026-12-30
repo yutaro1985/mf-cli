@@ -508,6 +508,29 @@ func TestExtractScope_NonOAuth2First(t *testing.T) {
 	}
 }
 
+func TestDescribe_AccountingScopeIgnoresAPIKeyPermissions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ security, want string }{
+		{"[{ApiKey: [viewer]}, {OAuth2: [mfc/accounting/accounts.read]}]", "mfc/accounting/accounts.read"},
+		{"[{OAuth2: [mfc/accounting/accounts.read]}, {ApiKey: [viewer]}]", "mfc/accounting/accounts.read"},
+		{"[{ApiKey: [viewer]}]", ""},
+	} {
+		s := mustNewSchema(t, `
+security: [{OAuth2: [fallback]}]
+paths:
+  /api/v3/accounts:
+    get:
+      security: `+tc.security)
+		info, err := s.Describe("accounts")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Operations[0].RequiredScope; got != tc.want {
+			t.Errorf("security %s: required_scope = %q, want %q", tc.security, got, tc.want)
+		}
+	}
+}
+
 func TestExtractScope_OAuth2EmptyScopes(t *testing.T) {
 	t.Parallel()
 	opData := map[string]any{
@@ -748,7 +771,10 @@ func TestNewInvoice_ListsInvoiceResources(t *testing.T) {
 		t.Fatalf("NewInvoice() error: %v", err)
 	}
 	got := s.ListResources()
-	want := []string{"invoice-departments", "invoice-items", "invoice-partners", "invoices"}
+	want := []string{
+		"invoice-departments", "invoice-items", "invoice-office", "invoice-partners",
+		"invoice-quotes", "invoice-sent-histories", "invoices",
+	}
 	if len(got) != len(want) {
 		t.Fatalf("ListResources() = %v, want %v", got, want)
 	}
