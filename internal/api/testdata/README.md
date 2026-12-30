@@ -1,6 +1,7 @@
 # Invoice API testdata
 
-These are synthetic inputs for the invoice API, model, and command tests.
+The invoice model tests and `TestInvoiceFixtures_MatchEmbeddedSpec` read these synthetic JSON files.
+The invoice API and command tests use their own samples.
 The [pinned invoice spec](../../../iv_openapi.yaml) defines their shapes.
 The fixtures use sample IDs and substitute values, including `example.test` URLs.
 They are not verbatim copies of upstream examples.
