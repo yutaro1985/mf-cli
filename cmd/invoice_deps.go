@@ -31,6 +31,7 @@ var (
 
 // BillingClient covers the invoice billings endpoints.
 type BillingClient interface {
+	DownloadBillingPDF(ctx context.Context, id string, dst io.Writer) error
 	GetBillings(ctx context.Context, params api.BillingListParams) ([]byte, error)
 	GetBilling(ctx context.Context, id string) ([]byte, error)
 	CreateBilling(ctx context.Context, req *invoicemodel.CreateBillingRequest) ([]byte, error)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/url"
 	"strings"
 
@@ -38,6 +39,15 @@ func (f *fakeInvoiceClient) GetBillings(_ context.Context, p api.BillingListPara
 	f.gotListParams = p
 	return f.listResp, f.err
 }
+func (f *fakeInvoiceClient) DownloadBillingPDF(_ context.Context, id string, dst io.Writer) error {
+	f.gotID = id
+	if f.err != nil {
+		return f.err
+	}
+	_, err := dst.Write(f.getResp)
+	return err
+}
+
 func (f *fakeInvoiceClient) GetBilling(_ context.Context, id string) ([]byte, error) {
 	f.gotID = id
 	return f.getResp, f.err

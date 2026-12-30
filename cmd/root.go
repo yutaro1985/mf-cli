@@ -38,8 +38,16 @@ func init() {
 }
 
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	if code := execute(rootCmd); code != 0 {
+		os.Exit(code)
 	}
+}
+
+func execute(root *cobra.Command) int {
+	cmd, err := root.ExecuteC()
+	if err != nil {
+		fmt.Fprintln(cmd.ErrOrStderr(), err)
+		return 1
+	}
+	return 0
 }
