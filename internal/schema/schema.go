@@ -38,6 +38,7 @@ type OperationInfo struct {
 	Description          string          `json:"description,omitempty"`
 	Parameters           []ParameterInfo `json:"parameters,omitempty"`
 	HasRequestBody       bool            `json:"has_request_body,omitempty"`
+	RequestBodyRequired  bool            `json:"-"`
 	RequestBodySchemaRef string          `json:"request_body_schema_ref,omitempty"`
 	RequiredScope        string          `json:"required_scope,omitempty"`
 }
@@ -235,7 +236,7 @@ func (s *Schema) Describe(resource string) (*ResourceInfo, error) {
 			op.Description = cleanDescription(getString(opData, "description"))
 			op.Parameters = mergeParameters(pathLevelParams, extractParameters(opData))
 			op.HasRequestBody = hasRequestBody(opData)
-			op.RequestBodySchemaRef = extractRequestBodySchemaRef(opData, s.spec)
+			op.RequestBodySchemaRef, op.RequestBodyRequired = requestBodyInfo(opData, s.spec)
 			op.RequiredScope = extractScope(opData, s.spec, op.Method)
 			info.Operations = append(info.Operations, op)
 		}
@@ -331,52 +332,19 @@ func hasRequestBody(opData map[string]any) bool {
 	return ok
 }
 
-// extractRequestBodySchemaRef returns a human-readable reference for the
-// request body schema, when one is declared. It performs only one level
-// of $ref resolution:
-//
-//  1. If `requestBody.$ref` points at `#/components/requestBodies/X`,
-//     dereference it once.
-//  2. Then read `content."application/json".schema.$ref` (or `.type`
-//     when no $ref) from that node.
-//
-// Returns the bare component name (e.g. "BillingNewTemplateCreateRequest")
-// for refs, or the schema type string when the body schema is inline.
-// Empty string means no request body or no JSON content was found.
-func extractRequestBodySchemaRef(opData, spec map[string]any) string {
-	rawBody, ok := opData["requestBody"]
-	if !ok {
-		return ""
-	}
-	bodyMap, ok := rawBody.(map[string]any)
-	if !ok {
-		return ""
-	}
-
-	// Resolve a top-level requestBody $ref one level. When the
-	// requestBody is referenced by name, prefer the component name
-	// itself for describe output unless the inner content explicitly
-	// points at a schema $ref (in which case that more specific name
-	// is more useful). This keeps the canonical body identifier
-	// (e.g. "BillingNewTemplateCreateRequest") visible even when the
-	// schema is inline as `type: object`.
-	if ref, ok := bodyMap["$ref"].(string); ok && ref != "" {
+// The request body's required flag defaults to false, independently of
+// any required properties in the JSON schema.
+func requestBodyInfo(opData, spec map[string]any) (string, bool) {
+	body, _ := opData["requestBody"].(map[string]any)
+	if ref := getString(body, "$ref"); ref != "" {
 		resolved, name := resolveRef(spec, ref, "requestBodies")
-		if resolved != nil {
-			if schemaRef := innerSchemaRefName(resolved); schemaRef != "" {
-				return schemaRef
-			}
+		// Keep the component name unless it references a more specific schema.
+		if schema := innerSchemaRefName(resolved); schema != "" {
+			name = schema
 		}
-		if name != "" {
-			return name
-		}
-		return ""
+		return name, getBool(resolved, "required")
 	}
-
-	if name := schemaRefFromContent(bodyMap); name != "" {
-		return name
-	}
-	return ""
+	return schemaRefFromContent(body), getBool(body, "required")
 }
 
 // schemaRefFromContent reads body.content."application/json".schema and

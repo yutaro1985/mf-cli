@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -133,6 +134,42 @@ func TestRunDescribe_AccountingDefault(t *testing.T) {
 	// invoice-prefixed names must NOT appear in accounting list.
 	if strings.Contains(out, "invoice-") {
 		t.Errorf("accounting list unexpectedly includes invoice resources: %s", out)
+	}
+}
+
+func TestRunDescribe_ReferencedBodyRequirementOnlyAffectsTable(t *testing.T) {
+	const spec = `
+paths:
+  /invoice_template_billings:
+    post:
+      operationId: create
+      requestBody:
+        $ref: '#/components/requestBodies/Input'
+components:
+  requestBodies:
+    Input:
+      required: REQUIRED
+      content:
+        application/json:
+          schema: {type: object, required: [title]}
+`
+	const want = `{"resource":"invoices","operations":[{"name":"create","method":"POST","path":"/invoice_template_billings","has_request_body":true,"request_body_schema_ref":"Input"}]}`
+	for _, tc := range []struct{ flag, label string }{{"false", "optional"}, {"true", "required"}} {
+		specs := map[string][]byte{apiInvoice: []byte(strings.Replace(spec, "REQUIRED", tc.flag, 1))}
+		var table, data bytes.Buffer
+		if err := runDescribe(specs, apiInvoice, "table", false, "invoices", &table); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(table.String(), "Body:    "+tc.label+"\n") {
+			t.Errorf("expected %s body, got %s", tc.label, table.String())
+		}
+		if err := runDescribe(specs, apiInvoice, "json", false, "invoices", &data); err != nil {
+			t.Fatal(err)
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, data.Bytes()); err != nil || compact.String() != want {
+			t.Errorf("required=%s: unexpected JSON %s", tc.flag, data.String())
+		}
 	}
 }
 

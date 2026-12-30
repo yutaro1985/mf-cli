@@ -161,7 +161,11 @@ func printDescribeTable(w io.Writer, info *schema.ResourceInfo) {
 			fmt.Fprintf(w, "  Scope:   %s\n", op.RequiredScope)
 		}
 		if op.HasRequestBody {
-			fmt.Fprintf(w, "  Body:    required\n")
+			requirement := "optional"
+			if op.RequestBodyRequired {
+				requirement = "required"
+			}
+			fmt.Fprintf(w, "  Body:    %s\n", requirement)
 		}
 		if op.RequestBodySchemaRef != "" {
 			fmt.Fprintf(w, "  Body schema: %s\n", op.RequestBodySchemaRef)
